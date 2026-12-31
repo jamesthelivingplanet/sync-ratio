@@ -1,0 +1,60 @@
+namespace sync_ratio
+
+// The design-system files the page links to: `/assets/tokens.css`, `/assets/theme.css`, `/assets/favicon.svg` and `/assets/fonts/<name>.woff2`.
+// They are plain files in an assets directory (see `assets_dir`), read on each request, so a restyle needs no rebuild.
+
+/// Where the asset files live: `$SYNC_RATIO_ASSETS`; else `assets/` beside the executable when it holds `tokens.css`; else `~/.repositories/sync-ratio/assets`.
+pub fn assets_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SYNC_RATIO_ASSETS") is .Some(p) {
+        if !p.is_empty() { return p.clone() }
+    }
+    let args = std.os.args()
+    if args.len() > 0 {
+        if args[0].contains("/") {
+            let beside: Option<str> = try { std.path.join(std.path.parent(args[0])?, "assets") }
+            if beside is .Some(dir) {
+                let there: Option<bool> = try { std.sys.Fs.exists(std.path.join(dir, "tokens.css"))? }
+                if there ?? false { return dir.clone() }
+            }
+        }
+    }
+    std.path.join(std.sys.Env.var("HOME") ?? ".", ".repositories/sync-ratio/assets")
+}
+
+/// A file name that cannot leave the directory: letters, digits, `.`, `-`, `_`, and not starting with a dot.
+priv fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == 46 || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+priv fn not_found() -> http.Response {
+    http.Response.text(404, "No such asset.\n")
+}
+
+priv fn file_response(path: str, content_type: str, cache: str) -> http.Response needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try { std.sys.Fs.read(path)? }
+    let .Some(bytes) = data else { return not_found() }
+    http.Response.bytes(200, bytes)
+        .with_content_type(content_type)
+        .with_header("Cache-Control", cache)
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// `GET /assets/<name>.css` and `GET /assets/<name>.svg`: the stylesheets and the favicon. Short cache, so a restyle shows up soon.
+pub fn serve_css(dir: str, name: str) -> http.Response needs { std.sys.Fs } {
+    if !safe_name(name) { return not_found() }
+    let path = std.path.join(dir, name)
+    if name.ends_with(".css") { return file_response(path, "text/css; charset=utf-8", "public, max-age=3600") }
+    if name.ends_with(".svg") { return file_response(path, "image/svg+xml", "public, max-age=3600") }
+    not_found()
+}
+
+/// `GET /assets/fonts/<name>.woff2`: the self-hosted fonts. Cached for a year; a new font gets a new file name.
+pub fn serve_font(dir: str, name: str) -> http.Response needs { std.sys.Fs } {
+    if !safe_name(name) || !name.ends_with(".woff2") { return not_found() }
+    file_response(std.path.join(std.path.join(dir, "fonts"), name), "font/woff2", "public, max-age=31536000, immutable")
+}

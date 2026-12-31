@@ -1,0 +1,147 @@
+namespace sync_ratio
+
+// tokens.css exactly as the design system gives it (two lines, one trailing newline).
+priv const TOKENS_EXPECTED: str = ":root{color-scheme:dark;--abyss:#0d0a12;--dusk:#18131f;--violet-line:#342a47;--bone:#f2eff6;--lilac-grey:#9a8fb0;--seal-red:#e01b24;--coral:#ff5c5c;--moss:#3a9a5a;--signal-blue:#2f7fd1;--hazard-yellow:#ffd23f;--hazard-orange:#ff8a1f;--acid-green:#9be22d;--void:var(--abyss);--panel:var(--dusk);--line:var(--violet-line);--ink:var(--bone);--dim:var(--lilac-grey);--seal:var(--seal-red);--error:var(--coral);--ok:var(--moss);--info:var(--signal-blue);--warn:var(--hazard-yellow);--signal:var(--hazard-orange);--focus:var(--acid-green);--radius-s:8px;--radius-m:10px;--radius-l:14px;--font-title:\"Playfair Display\",Georgia,serif;--font-body:Inter,system-ui,sans-serif}\n:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n"
+
+priv fn asset_text(r: http.Response) -> str {
+    match r.body {
+        .Bytes(b) => std.text.from_utf8_lossy(b),
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+/// `#` followed by three or six hex digits.
+priv fn has_hex_colour(s: str) -> bool {
+    let parts = s.split("#")
+    for i in 1..parts.len() {
+        let p = parts[i]
+        let n: u64 = 0
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) { n += 1 } else { break }
+        }
+        if n == 3 || n == 6 { return true }
+    }
+    false
+}
+
+test "the shipped tokens.css is the design system's text, byte for byte, and is served as CSS" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read_text("assets/tokens.css")?
+        assert file == TOKENS_EXPECTED
+        let r = serve_css("assets", "tokens.css")
+        assert r.status == 200
+        assert r.content_type == "text/css; charset=utf-8"
+        assert asset_text(r) == TOKENS_EXPECTED
+        assert (r.header("cache-control") ?? "").contains("max-age")
+        assert r.header("x-content-type-options") == .Some("nosniff")
+    }
+}
+
+test "theme.css holds the eight mood colours exactly, their roles and the font faces; fonts and favicon are served" {
+    provide { std.sys.Host } {
+        let t = serve_css("assets", "theme.css")
+        assert t.status == 200 && t.content_type == "text/css; charset=utf-8"
+        let css = asset_text(t)
+        assert css.contains("--calm-blue:#4a90d9") && css.contains("--energetic-orange:#f28c28") && css.contains("--joyful-yellow:#f2c744") && css.contains("--content-green:#5aa469")
+        assert css.contains("--sad-indigo:#4b4fa8") && css.contains("--anxious-purple:#8e5ab5") && css.contains("--angry-red:#d64545") && css.contains("--tired-grey:#8a8f98")
+        for family in ["calm", "energetic", "joyful", "content", "sad", "anxious", "angry", "tired"] {
+            assert css.contains("--mood-${family}:var(--")
+        }
+        assert css.contains("fonts/playfair-display-900.woff2") && css.contains("fonts/inter-400.woff2") && css.contains("fonts/inter-600.woff2")
+        for name in ["playfair-display-900.woff2", "inter-400.woff2", "inter-600.woff2"] {
+            let f = serve_font("assets", name)
+            assert f.status == 200 && f.content_type == "font/woff2"
+            assert f.body.len() > 1000
+            assert (f.header("cache-control") ?? "").contains("immutable")
+        }
+        let icon = serve_css("assets", "favicon.svg")
+        assert icon.status == 200 && icon.content_type == "image/svg+xml"
+        assert asset_text(icon).contains("<svg")
+    }
+}
+
+test "the seeded mood colours in the store match the theme" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        init_store()?
+        let css = asset_text(serve_css("assets", "theme.css"))
+        let list = list_moods(.None, .None, .None)?
+        assert list.families.len() == 8
+        for fam in list.families {
+            assert css.contains(fam.color)
+        }
+    }
+}
+
+test "a missing asset is a 404, and names that could leave the directory or have the wrong type are refused" {
+    provide { std.sys.Host } {
+        assert serve_css("assets", "nope.css").status == 404
+        assert serve_font("assets", "nope.woff2").status == 404
+        assert serve_css("assets", "../Cargo.css").status == 404
+        assert serve_css("assets", ".hidden.css").status == 404
+        assert serve_css("assets", "package.blood").status == 404
+        assert serve_css("assets", "").status == 404
+        assert serve_font("assets", "OFL-inter.txt").status == 404
+        assert serve_font("assets", "..%2Fx.woff2").status == 404
+        assert serve_css("no-such-dir", "tokens.css").status == 404
+    }
+}
+
+test "the asset routes are plain GETs, 404 when the files are missing, and the other routes still work" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
+        init_store()?
+        assert http.call(.Get, "/assets/tokens.css").status == 404
+        assert http.call(.Get, "/assets/fonts/inter-400.woff2").status == 404
+        let dir = assets_dir()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "fonts"))?
+        std.sys.Fs.write(std.path.join(dir, "tokens.css"), std.bytes.of_str(TOKENS_EXPECTED))?
+        std.sys.Fs.write(std.path.join(dir, "fonts/inter-400.woff2"), std.bytes.of_str("wOF2fake"))?
+        let css = http.call(.Get, "/assets/tokens.css")
+        assert css.status == 200 && css.content_type == "text/css; charset=utf-8"
+        assert asset_text(css) == TOKENS_EXPECTED
+        let font = http.call(.Get, "/assets/fonts/inter-400.woff2")
+        assert font.status == 200 && font.content_type == "font/woff2"
+        assert asset_text(font) == "wOF2fake"
+        assert http.call(.Get, "/assets/theme.css").status == 404
+        assert http.call(.Get, "/assets/fonts/inter-600.woff2").status == 404
+        assert http.call(.Get, "/assets/fonts/tokens.css").status == 404
+        assert http.call(.Get, "/assets/inter-400.woff2").status == 404
+        assert http.call(.Get, "/healthz").status == 200
+        assert http.call(.Get, "/utcp").status == 200
+    }
+}
+
+test "the page links tokens then theme, allows only self-hosted resources, and makes no outside request" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
+        init_store()?
+        let r = http.call(.Get, "/")
+        assert r.status == 200
+        let csp = r.header("content-security-policy") ?? ""
+        assert csp.contains("default-src 'none'") && csp.contains("font-src 'self'") && csp.contains("style-src 'self' 'unsafe-inline'") && csp.contains("img-src 'self' data:")
+        assert !csp.contains("http://") && !csp.contains("https://") && !csp.contains("*")
+        let h = asset_text(r)
+        let tokens_at = h.find("href=\"assets/tokens.css\"")?
+        let theme_at = h.find("href=\"assets/theme.css\"")?
+        assert tokens_at < theme_at
+        assert h.contains("href=\"assets/favicon.svg\"")
+        assert !h.contains("http://") && !h.contains("https://") && !h.contains("//fonts.") && !h.contains("@import") && !h.contains("url(")
+        assert !h.contains("prefers-color-scheme") && !h.contains("theme-color") && !h.contains("light dark")
+    }
+}
+
+test "the page uses role variables only: no hex colours and no font names" {
+    let h = PAGE_HTML.clone()
+    assert !has_hex_colour(h)
+    for font in ["Playfair", "Inter", "Georgia", "Times", "Segoe", "Roboto", "system-ui", "sans-serif", "ui-serif", "monospace"] {
+        assert !h.contains(font)
+    }
+}
+
+test "the header mark is on the page: a seal ring, twelve ticks, two orbs and a lens, and the wordmark" {
+    assert PAGE_HTML.contains("class=\"mk\"") && PAGE_HTML.contains("viewBox=\"0 0 64 64\"")
+    assert PAGE_HTML.contains("class=\"mk-lens\"") && PAGE_HTML.split("class=\"mk-orb\"").len() == 3
+    assert PAGE_HTML.split("M").len() > 12
+    assert PAGE_HTML.contains("<span class=\"wm\">Sync Ratio</span>")
+    assert PAGE_HTML.contains("<h1 class=\"mark\">")
+}

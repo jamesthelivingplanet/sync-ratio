@@ -21,6 +21,7 @@ Fair warning: Blood is pre-alpha and its HTTP stack has not been audited. **Sync
 | `POST /photos`, `GET /photos/<name>` | Upload a photo (raw image bytes as the body), fetch it back |
 | `GET /export.json`, `GET /export.md` | Download the journal (query: `from`, `to`, `trashed=1`); photos are referenced by path |
 | `GET /healthz` | `ok` |
+| `GET /assets/...` | The page's stylesheets, fonts and favicon, read from the assets directory (see Settings) |
 
 ## Tools
 
@@ -76,7 +77,7 @@ scripts/dev build     # regenerates src/page.blood, builds dist/sync-ratio
 scripts/dev run       # foreground on a scratch data dir (.scratch-data)
 ```
 
-`assets/index.html` is the page (plain HTML, CSS and JS, no dependencies); `scripts/embed-page.sh` compiles it into `src/page.blood`. Edit the HTML, then `scripts/dev page`.
+`assets/index.html` is the page (plain HTML, CSS and JS, no dependencies); `scripts/embed-page.sh` compiles it into `src/page.blood`. Edit the HTML, then `scripts/dev page`. The look follows the shared design system (`DESIGN.md`): `assets/tokens.css`, `assets/theme.css`, self-hosted fonts and the favicon live in `assets/` and are served at `/assets/...`, so a binary run from elsewhere needs them beside it or `SYNC_RATIO_ASSETS` set.
 
 Try it:
 
@@ -95,6 +96,7 @@ Photos: `curl -s --data-binary @pic.jpg http://127.0.0.1:8492/photos` returns `{
 |---|---|
 | `SYNC_RATIO_DATA_DIR` | `~/.local/share/sync-ratio` |
 | `SYNC_RATIO_PORT` | `8492` (loopback only) |
+| `SYNC_RATIO_ASSETS` | `assets/` beside the executable (when it holds `tokens.css`), else `~/.repositories/sync-ratio/assets`: where `/assets/...` files are read from on each request |
 | `SYNC_RATIO_DEFAULT_TZ` | `UTC`: the zone for callers that name no `tz`. Shown in the UTCP manual under `timezone` |
 | `SYNC_RATIO_PUBLIC_BASE_URL` | unset: the UTCP manual builds its URLs from the request's `Host` and `X-Forwarded-Proto` headers. Set it (for example `https://your-host.example:8448`) behind a proxy that does not forward them |
 
@@ -106,7 +108,7 @@ scripts/dev status
 EXPOSE_PORT=8448 scripts/dev expose   # optional: tailscale serve --bg --https=8448 http://127.0.0.1:8492
 ```
 
-`install` sets up a systemd user service. The binary is dynamically linked against the glibc of the build shell, so `install` also adds a nix GC root for it. To pass settings to the service, uncomment or add `Environment=` lines in `deploy/sync-ratio.service`. Exposing it with Tailscale Serve (or any proxy) is your decision; the app itself has no login, so only expose it to networks you trust.
+`install` copies `assets/` to `~/sync-ratio/assets`, where the binary finds it. It sets up a systemd user service. The binary is dynamically linked against the glibc of the build shell, so `install` also adds a nix GC root for it. To pass settings to the service, uncomment or add `Environment=` lines in `deploy/sync-ratio.service`. Exposing it with Tailscale Serve (or any proxy) is your decision; the app itself has no login, so only expose it to networks you trust.
 
 ## Data and backups
 

@@ -14,6 +14,7 @@ case "${1:-help}" in
            mkdir -p "$SYNC_RATIO_DATA_DIR"; exec dist/sync-ratio ;;
   install) # copy the binary to ~/sync-ratio, link the user unit, pin its libc, restart
            mkdir -p "$HOME/sync-ratio" "$data"
+           mkdir -p "$HOME/sync-ratio/assets" && cp -r assets/. "$HOME/sync-ratio/assets/"   # the binary serves these (see SYNC_RATIO_ASSETS)
            install -m 755 dist/sync-ratio "$HOME/sync-ratio/sync-ratio.new"
            mv "$HOME/sync-ratio/sync-ratio.new" "$HOME/sync-ratio/sync-ratio"
            ln -sfn "$PWD/deploy/sync-ratio.service" "$HOME/.config/systemd/user/sync-ratio.service"

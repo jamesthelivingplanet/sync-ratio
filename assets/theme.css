@@ -1,0 +1,8 @@
+/* Sync Ratio theme: the only place with hex colours and font names besides tokens.css. Components use the role variables. */
+@font-face{font-family:"Playfair Display";font-weight:900;font-style:normal;font-display:swap;src:url(fonts/playfair-display-900.woff2) format("woff2")}
+@font-face{font-family:Inter;font-weight:400;font-style:normal;font-display:swap;src:url(fonts/inter-400.woff2) format("woff2")}
+@font-face{font-family:Inter;font-weight:600;font-style:normal;font-display:swap;src:url(fonts/inter-600.woff2) format("woff2")}
+:root{
+--calm-blue:#4a90d9;--energetic-orange:#f28c28;--joyful-yellow:#f2c744;--content-green:#5aa469;--sad-indigo:#4b4fa8;--anxious-purple:#8e5ab5;--angry-red:#d64545;--tired-grey:#8a8f98;
+--mood-calm:var(--calm-blue);--mood-energetic:var(--energetic-orange);--mood-joyful:var(--joyful-yellow);--mood-content:var(--content-green);--mood-sad:var(--sad-indigo);--mood-anxious:var(--anxious-purple);--mood-angry:var(--angry-red);--mood-tired:var(--tired-grey);
+--family-default:#7a8ca0}

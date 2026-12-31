@@ -12,9 +12,14 @@ priv const ROUTE_PHOTO: u32 = 7
 priv const ROUTE_HEALTH: u32 = 8
 priv const ROUTE_EXPORT_JSON: u32 = 10
 priv const ROUTE_EXPORT_MD: u32 = 11
+priv const ROUTE_ASSET: u32 = 12
+priv const ROUTE_FONT: u32 = 13
 
 /// The largest photo accepted.
 pub const MAX_PHOTO_BYTES: u64 = 8 * 1024 * 1024
+
+/// The Content-Security-Policy of the page: own styles, scripts, fonts and images, nothing from outside.
+pub const PAGE_CSP: str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 pub const SERVER_NAME: str = "sync-ratio"
 pub const SERVER_VERSION: str = "0.1.0"
@@ -275,7 +280,7 @@ priv fn send_photo(photo_dir: str, name: str) -> http.Response needs { std.sys.F
 
 // The app
 
-pub layer App.SyncRatio(photo_dir: str, public_base: str, default_tz: str): http.App needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer App.SyncRatio(photo_dir: str, public_base: str, default_tz: str): http.App needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_PAGE)?
         b.add(.Get, "/utcp", ROUTE_UTCP)?
@@ -288,12 +293,14 @@ pub layer App.SyncRatio(photo_dir: str, public_base: str, default_tz: str): http
         b.add(.Get, "/healthz", ROUTE_HEALTH)?
         b.add(.Get, "/export.json", ROUTE_EXPORT_JSON)?
         b.add(.Get, "/export.md", ROUTE_EXPORT_MD)?
+        b.add(.Get, "/assets/{name}", ROUTE_ASSET)?
+        b.add(.Get, "/assets/fonts/{name}", ROUTE_FONT)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         match req.route_id {
-            ROUTE_PAGE => http.Response.text(200, PAGE_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+            ROUTE_PAGE => http.Response.text(200, PAGE_HTML.clone()).with_content_type("text/html; charset=utf-8").with_header("Content-Security-Policy", PAGE_CSP),
             ROUTE_UTCP => json_response(200, utcp_manual(base_url(public_base, req), default_tz)),
             ROUTE_TOOL => run_http_tool(make_ctx(photo_dir, default_tz), req.param(0) ?? "", req.body_bytes()),
             ROUTE_MCP => run_mcp(make_ctx(photo_dir, default_tz), req.body_bytes()),
@@ -303,6 +310,8 @@ pub layer App.SyncRatio(photo_dir: str, public_base: str, default_tz: str): http
             ROUTE_HEALTH => http.Response.text(200, "ok"),
             ROUTE_EXPORT_JSON => export_download(make_ctx(photo_dir, default_tz), req, false),
             ROUTE_EXPORT_MD => export_download(make_ctx(photo_dir, default_tz), req, true),
+            ROUTE_ASSET => serve_css(assets_dir(), req.param(0) ?? ""),
+            ROUTE_FONT => serve_font(assets_dir(), req.param(0) ?? ""),
             _ => error_response(404, "not found"),
         }
     }

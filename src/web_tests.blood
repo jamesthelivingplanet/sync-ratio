@@ -79,7 +79,7 @@ test "MCP initialize, tools/list and tools/call work without a session" {
 }
 
 test "the HTTP routes answer" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
         init_store()?
         let page = http.call(.Get, "/")
         assert page.status == 200 && body_of(page).contains("Sync Ratio")
@@ -107,7 +107,7 @@ test "the HTTP routes answer" {
 }
 
 test "photos upload, serve back, and refuse bad names and bad files" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
         init_store()?
         let up = http.call(.Post, "/photos", "", "GIF89a-not-really-but-starts-like-one")
         assert up.status == 201
@@ -152,7 +152,7 @@ test "add_mood works through the shared registry" {
 }
 
 test "get_today, tz and export work through the registry and the routes" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
         init_store()?
         let t = http.call(.Post, "/tools/get_today", "", r#"{"tz":"America/Denver"}"#)
         assert t.status == 200 && body_of(t).contains("\"tz\":\"America/Denver\"") && body_of(t).contains("\"default_tz\":\"America/Phoenix\"")
