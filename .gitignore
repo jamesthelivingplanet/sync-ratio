@@ -1,0 +1,11 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/sync_ratio
+/dist/
+/.scratch-data/

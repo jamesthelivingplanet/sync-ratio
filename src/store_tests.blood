@@ -1,0 +1,488 @@
+namespace sync_ratio
+
+priv fn ctx(today: str, hhmm: str, now_s: i64) -> Ctx {
+    Ctx { photo_dir: "/photos", today: today.clone(), hhmm: hhmm.clone(), zone: "America/Phoenix", now_s }
+}
+
+priv fn words(w: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in w.split(",") { out.push(x.clone()) }
+    out
+}
+
+priv fn main_family(d: Day) -> str {
+    if d.main_mood is .Some(m) { m.family.clone() } else { "none" }
+}
+
+test "the starter families are seeded once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        init_store()?
+        let list = list_moods(.None, .None, .None)?
+        assert list.families.len() == 8
+        assert list.families[0].name == "calm"
+        assert list.families[0].color == "#4a90d9"
+        assert list.families[0].words.len() == 3
+        assert list.families[7].words[2] == "numb"
+    }
+}
+
+test "new words and families can be added" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let a = list_moods(.Some("Cozy"), .Some("calm"), .None)?
+        assert a.families[0].words.len() == 4
+        let b = list_moods(.Some("curious"), .Some("wonder"), .Some("#00aa88"))?
+        assert b.families.len() == 9
+        assert b.families[8].name == "wonder"
+        assert (try { let _ = list_moods(.Some("cozy"), .Some("calm"), .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+        assert (try { let _ = list_moods(.Some("amused"), .Some("fun"), .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+    }
+}
+
+test "add an entry and read the day" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let r = add_entry(c, "good morning", words("happy,grateful"), .None, .None, .None, .None, .None)?
+        assert r.entry.date == "2026-03-10"
+        assert r.entry.time == "09:15"
+        assert r.entry.moods.len() == 2
+        assert !r.entry.edited
+        let day = get_day("2026-03-10")?
+        assert day.entries.len() == 1
+        assert main_family(day) == "joyful"
+        assert day.family_counts.len() == 2
+    }
+}
+
+test "unknown moods, no moods and future dates are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        assert (try { let _ = add_entry(c, "x", words("blissful"), .None, .None, .None, .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        assert (try { let _ = add_entry(c, "x", [], .None, .None, .None, .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        assert (try { let _ = add_entry(c, "x", words("happy"), .Some("2026-03-11"), .None, .None, .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        assert (try { let _ = add_entry(c, "x", words("happy"), .Some("2026-02-30"), .None, .None, .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        assert get_day("2026-03-10")?.entries.len() == 0
+    }
+}
+
+test "backfilling a past date" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let r = add_entry(c, "last week", words("worried"), .Some("2026-03-03"), .None, .None, .None, .None)?
+        assert r.entry.date == "2026-03-03"
+        assert r.entry.time == "12:00"
+        assert main_family(get_day("2026-03-03")?) == "anxious"
+        assert get_day("2026-03-10")?.entries.len() == 0
+    }
+}
+
+test "the family with the most entries wins" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let _ = add_entry(c, "a", words("happy"), .None, .Some("08:00"), .None, .None, .None)?
+        let _ = add_entry(c, "b", words("worried"), .None, .Some("09:00"), .None, .None, .None)?
+        let _ = add_entry(c, "c", words("elated"), .None, .Some("10:00"), .None, .None, .None)?
+        assert main_family(get_day("2026-03-10")?) == "joyful"
+    }
+}
+
+test "a family counts once per entry, not once per word" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let _ = add_entry(c, "a", words("peaceful,relaxed,serene"), .None, .Some("08:00"), .None, .None, .None)?
+        let _ = add_entry(c, "b", words("worried"), .None, .Some("09:00"), .None, .None, .None)?
+        let _ = add_entry(c, "c", words("stressed"), .None, .Some("10:00"), .None, .None, .None)?
+        let day = get_day("2026-03-10")?
+        assert main_family(day) == "anxious"
+    }
+}
+
+test "a tie goes to the family of the latest entry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let _ = add_entry(c, "a", words("peaceful"), .None, .Some("08:00"), .None, .None, .None)?
+        let _ = add_entry(c, "b", words("motivated"), .None, .Some("10:00"), .None, .None, .None)?
+        assert main_family(get_day("2026-03-10")?) == "energetic"
+        let _ = add_entry(c, "c", words("lonely"), .None, .Some("09:00"), .None, .None, .None)?
+        let day = get_day("2026-03-10")?
+        assert main_family(day) == "energetic"
+        let _ = add_entry(c, "d", words("peaceful"), .None, .Some("11:00"), .None, .None, .None)?
+        assert main_family(get_day("2026-03-10")?) == "calm"
+    }
+}
+
+test "a tie inside the latest entry takes its first listed word" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let _ = add_entry(c, "a", words("grateful,peaceful"), .None, .Some("08:00"), .None, .None, .None)?
+        assert main_family(get_day("2026-03-10")?) == "content"
+        let _ = add_entry(c, "b", words("serene"), .None, .Some("09:00"), .None, .None, .None)?
+        let _ = add_entry(c, "c", words("hopeful"), .None, .Some("10:00"), .None, .None, .None)?
+        assert main_family(get_day("2026-03-10")?) == "content"
+    }
+}
+
+test "the dominant word shades the square colour" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let _ = add_entry(c, "a", words("happy"), .None, .Some("08:00"), .None, .None, .None)?
+        let first = get_day("2026-03-10")?
+        assert first.main_mood is .Some(m) && m.color == "#f2c744"
+        let _ = add_entry(c, "b", words("elated"), .None, .Some("09:00"), .None, .None, .None)?
+        let _ = add_entry(c, "c", words("elated"), .None, .Some("10:00"), .None, .None, .None)?
+        let day = get_day("2026-03-10")?
+        assert day.main_mood is .Some(m) && m.word == .Some("elated") && m.color != "#f2c744"
+    }
+}
+
+test "a manual day mood sticks when later entries arrive" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let _ = add_entry(c, "a", words("happy"), .None, .Some("08:00"), .None, .None, .None)?
+        let set = set_day_mood("2026-03-10", .Some("sad"))?
+        assert main_family(set) == "sad"
+        assert set.day_override == .Some("sad")
+        let _ = add_entry(c, "b", words("elated"), .None, .Some("09:00"), .None, .None, .None)?
+        let _ = add_entry(c, "c", words("playful"), .None, .Some("10:00"), .None, .None, .None)?
+        let after = get_day("2026-03-10")?
+        assert main_family(after) == "sad"
+        assert after.entries.len() == 3
+        assert (try { let _ = set_day_mood("2026-03-10", .Some("bogus"))?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        let cleared = set_day_mood("2026-03-10", .None)?
+        assert cleared.day_override.is_none()
+        assert main_family(cleared) == "joyful"
+    }
+}
+
+test "an override can colour a day with no entries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let d = set_day_mood("2026-02-01", .Some("tired"))?
+        assert main_family(d) == "tired"
+        let range = get_range("2026-02-01", "2026-02-28")?
+        assert range.days.len() == 1
+        assert range.days[0].overridden
+    }
+}
+
+test "editing keeps the earlier versions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let made = add_entry(c, "first draft", words("worried"), .None, .None, .None, .None, .None)?
+        let id = made.entry.id
+        let e1 = update_entry(ctx("2026-03-10", "10:00", 2000), id, .Some("second draft"), .Some(words("relaxed,grateful")), .None, .None, .None, .None, .None)?
+        assert e1.entry.edited
+        assert e1.entry.text == "second draft"
+        assert e1.entry.revision == 2
+        assert e1.entry.revisions.len() == 1
+        assert e1.entry.revisions[0].text == "first draft"
+        assert e1.entry.revisions[0].moods[0] == "worried"
+        assert e1.entry.revisions[0].replaced_at == 2000
+        assert main_family(e1.day) == "calm" || main_family(e1.day) == "content"
+        let e2 = update_entry(ctx("2026-03-10", "11:00", 3000), id, .Some("third draft"), .None, .None, .None, .None, .None, .None)?
+        assert e2.entry.revisions.len() == 2
+        assert e2.entry.revisions[1].text == "second draft"
+        assert e2.entry.revisions[1].moods.len() == 2
+        assert e2.entry.moods.len() == 2
+        let same = update_entry(ctx("2026-03-10", "11:30", 3500), id, .Some("third draft"), .None, .None, .None, .None, .None, .None)?
+        assert same.entry.revisions.len() == 2
+        let moved = update_entry(ctx("2026-03-10", "12:00", 4000), id, .None, .None, .Some("2026-03-09"), .None, .None, .None, .None)?
+        assert moved.entry.date == "2026-03-09"
+        assert get_day("2026-03-10")?.entries.len() == 0
+        assert (try { let _ = update_entry(c, 999, .Some("x"), .None, .None, .None, .None, .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        assert (try { let _ = update_entry(c, id, .None, .Some(words("nonsense")), .None, .None, .None, .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+    }
+}
+
+test "deleting is soft and restoring brings the entry back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let made = add_entry(c, "oops", words("irritated"), .None, .None, .None, .None, .None)?
+        let id = made.entry.id
+        let gone = delete_entry(ctx("2026-03-10", "10:00", 5000), id)?
+        assert gone.purge_after == 5000 + 30 * 86400
+        let day = get_day("2026-03-10")?
+        assert day.entries.len() == 0
+        assert day.main_mood.is_none()
+        let trash = list_trash(ctx("2026-03-10", "10:00", 5001))?
+        assert trash.count == 1
+        assert (try { let _ = delete_entry(c, id)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        assert (try { let _ = update_entry(c, id, .Some("x"), .None, .None, .None, .None, .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        let back = restore_entry(ctx("2026-03-10", "10:05", 5002), id)?
+        assert back.entry.id == id
+        assert back.entry.deleted_at.is_none()
+        assert main_family(back.day) == "angry"
+        assert list_trash(ctx("2026-03-10", "10:05", 5003))?.count == 0
+        assert (try { let _ = restore_entry(c, id)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+    }
+}
+
+test "entries are purged after 30 days in the trash" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let made = add_entry(c, "oops", words("irritated"), .None, .None, .None, .None, .None)?
+        let id = made.entry.id
+        let _ = delete_entry(ctx("2026-03-10", "10:00", 5000), id)?
+        let day30 = 5000 + 30 * 86400
+        assert list_trash(ctx("2026-04-09", "10:00", day30))?.count == 1
+        assert list_trash(ctx("2026-04-09", "10:00", day30 + 1))?.count == 0
+        assert (try { let _ = restore_entry(ctx("2026-04-09", "10:00", day30 + 2), id)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+    }
+}
+
+test "missed days lists days without entries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let _ = add_entry(c, "a", words("happy"), .Some("2026-03-05"), .None, .None, .None, .None)?
+        let _ = add_entry(c, "b", words("happy"), .Some("2026-03-07"), .None, .None, .None, .None)?
+        let m = missed_days(c, .None, .None)?
+        assert m.from == "2026-03-05"
+        assert m.to == "2026-03-09"
+        assert m.count == 3
+        assert m.missed[0] == "2026-03-06"
+        assert m.missed[1] == "2026-03-08"
+        assert m.missed[2] == "2026-03-09"
+        let m2 = missed_days(c, .Some("2026-03-01"), .Some("2026-03-10"))?
+        assert m2.count == 8
+        assert missed_days(c, .None, .None)?.count == 3
+    }
+}
+
+test "search by text, word, family and date" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let _ = add_entry(c, "Walked the dog in the rain", words("peaceful"), .Some("2026-03-01"), .None, .None, .None, .None)?
+        let _ = add_entry(c, "Deadline stress 100% sure", words("stressed,exhausted"), .Some("2026-03-02"), .None, .None, .None, .None)?
+        let _ = add_entry(c, "Dog park again", words("happy"), .Some("2026-03-03"), .None, .None, .None, .None)?
+        assert search_entries(.Some("dog"), .None, .None, .None, .None, .None)?.count == 2
+        assert search_entries(.Some("DOG PARK"), .None, .None, .None, .None, .None)?.count == 1
+        assert search_entries(.Some("100%"), .None, .None, .None, .None, .None)?.count == 1
+        assert search_entries(.Some("%"), .None, .None, .None, .None, .None)?.count == 1
+        assert search_entries(.None, .Some("stressed"), .None, .None, .None, .None)?.count == 1
+        assert search_entries(.None, .None, .Some("anxious"), .None, .None, .None)?.count == 1
+        assert search_entries(.None, .None, .Some("tired"), .None, .None, .None)?.count == 1
+        assert search_entries(.None, .None, .None, .Some("2026-03-02"), .Some("2026-03-03"), .None)?.count == 2
+        let all = search_entries(.None, .None, .None, .None, .None, .Some(2))?
+        assert all.count == 2
+        assert all.entries[0].date == "2026-03-03"
+    }
+}
+
+test "the range reports each day's main mood and counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let _ = add_entry(c, "a", words("happy"), .Some("2026-03-01"), .None, .None, .None, .None)?
+        let _ = add_entry(c, "b", words("lonely,down"), .Some("2026-03-02"), .Some("08:00"), .None, .None, .None)?
+        let _ = add_entry(c, "c", words("happy"), .Some("2026-03-02"), .Some("09:00"), .None, .None, .None)?
+        let r = get_range("2026-03-01", "2026-03-31")?
+        assert r.days.len() == 2
+        assert r.days[0].date == "2026-03-01"
+        assert r.days[0].main_mood == .Some("joyful")
+        assert r.days[1].entries == 2
+        assert r.days[1].main_mood == .Some("joyful")
+        assert r.days[1].family_counts.len() == 2
+        assert (try { let _ = get_range("2026-03-05", "2026-03-01")?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+    }
+}
+
+test "photo names are checked" {
+    assert is_photo_name("0123456789abcdef0123456789abcdef.jpg")
+    assert is_photo_name("0123456789abcdef0123456789abcdef.webp")
+    assert !is_photo_name("../0123456789abcdef0123456789abcdef.jpg")
+    assert !is_photo_name("0123456789abcdef0123456789abcdef.exe")
+    assert !is_photo_name("0123456789ABCDEF0123456789abcdef.jpg")
+    assert !is_photo_name("short.jpg")
+    assert !is_photo_name("")
+}
+
+test "an entry can point at an uploaded photo and drop it again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:15", 1000)
+        let name = "0123456789abcdef0123456789abcdef.jpg"
+        assert (try { let _ = add_entry(c, "pic", words("happy"), .None, .None, .Some(name.clone()), .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        std.sys.Fs.make_dir_all("/photos")?
+        std.sys.Fs.write("/photos/${name}", [1, 2, 3])?
+        let r = add_entry(c, "pic", words("happy"), .None, .None, .Some(name.clone()), .None, .None)?
+        assert r.entry.photo == .Some("/photos/$name")
+        assert r.entry.photo_url == .Some("/photos/$name")
+        assert (try { let _ = add_entry(c, "bad", words("happy"), .None, .None, .Some("../etc/passwd"), .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) >= 400
+        let off = update_entry(c, r.entry.id, .None, .None, .None, .None, .Some(""), .None, .None)?
+        assert off.entry.photo.is_none()
+        assert off.entry.revisions.len() == 1
+        assert off.entry.revisions[0].photo == .Some("/photos/$name")
+    }
+}
+
+test "shades lighten with the word's rank" {
+    assert shade("#000000", 0) == "#000000"
+    assert shade("#000000", 1) == "#232323"
+    assert shade("#ffffff", 2) == "#ffffff"
+    assert is_color("#4a90d9")
+    assert !is_color("4a90d9")
+    assert !is_color("#4a90dz")
+}
+
+test "add_mood adds under a family, is idempotent, and validates" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let a = add_mood("cozy", "calm", .None)?
+        assert a.families[0].words.len() == 4
+        let again = add_mood("Cozy", "calm", .None)?
+        assert again.families[0].words.len() == 4
+        let b = add_mood("curious", "wonder", .Some("#00AA88"))?
+        assert b.families.len() == 9
+        assert b.families[8].color == "#00aa88"
+        assert (try { let _ = add_mood("cozy", "energetic", .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+        assert (try { let _ = add_mood("amused", "fun", .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+        assert (try { let _ = add_mood("amused", "fun", .Some("red"))?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+        assert (try { let _ = add_mood("", "calm", .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+    }
+}
+
+// An instant: UTC midnight of `date` plus hours and minutes.
+priv fn utc(date: str, h: i64, m: i64) -> i64 { day_number(date) * 86400 + h * 3600 + m * 60 }
+
+test "an evening in Phoenix is already tomorrow in UTC but stays on the Phoenix date" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        // 22:00 on 10 March in Phoenix (UTC-7, no DST) is 05:00 UTC on 11 March.
+        let now = utc("2026-03-11", 5, 0)
+        assert instant_of("America/Phoenix", "2026-03-10", "22:00") == now
+        let l = local_at("America/Phoenix", now)
+        assert l.date == "2026-03-10" && l.hhmm == "22:00" && l.offset_min == -420 && !l.dst
+        let r = add_entry(ctx("2026-03-10", "22:00", now), "late walk", words("peaceful"), .None, .None, .None, .None, .None)?
+        assert r.entry.date == "2026-03-10" && r.entry.time == "22:00"
+        assert r.date == "2026-03-10" && r.tz == "America/Phoenix" && r.at == now && r.date_defaulted
+        assert r.entry.utc_offset == "-07:00"
+        assert get_day("2026-03-11")?.entries.is_empty()
+        assert get_day("2026-03-10")?.entries.len() == 1
+    }
+}
+
+test "the writer's zone decides the day: Denver is already 11 March when Phoenix is still on the 10th" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        // 06:30 UTC on 11 March: 23:30 on the 10th in Phoenix (UTC-7), 00:30 on the 11th in Denver (MDT, UTC-6).
+        let now = utc("2026-03-11", 6, 30)
+        let c = ctx("2026-03-10", "23:30", now)
+        let phx = add_entry(c, "phoenix", words("peaceful"), .None, .None, .None, .None, .None)?
+        assert phx.entry.date == "2026-03-10" && phx.entry.time == "23:30"
+        let den = add_entry(c, "denver", words("peaceful"), .None, .None, .None, .None, .Some("America/Denver"))?
+        assert den.entry.date == "2026-03-11" && den.entry.time == "00:30" && den.tz == "America/Denver"
+        assert den.at == now && den.entry.utc_offset == "-06:00"
+        // an explicit date wins as the day, and the instant follows it
+        let back = add_entry(c, "backfill", words("peaceful"), .Some("2026-03-01"), .Some("08:15"), .None, .None, .Some("America/Denver"))?
+        assert back.entry.date == "2026-03-01" && back.at == utc("2026-03-01", 15, 15) && !back.date_defaulted
+        // a day after today in the entry's zone is refused; the same date is fine in Denver
+        assert (try { let _ = add_entry(c, "ahead", words("peaceful"), .Some("2026-03-12"), .None, .None, .None, .Some("America/Denver"))?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+    }
+}
+
+test "daylight time starts and ends on the right moments" {
+    let before = utc("2026-03-08", 8, 59)
+    let b = local_at("America/Denver", before)
+    assert b.hhmm == "01:59" && !b.dst && b.offset_min == -420
+    let after = local_at("America/Denver", utc("2026-03-08", 9, 0))
+    assert after.hhmm == "03:00" && after.dst && after.offset_min == -360
+    let late = local_at("America/Denver", utc("2026-11-01", 7, 59))
+    assert late.hhmm == "01:59" && late.dst
+    let back = local_at("America/Denver", utc("2026-11-01", 8, 0))
+    assert back.hhmm == "01:00" && !back.dst && back.offset_min == -420
+    // Pacific, a near-midnight entry in July is still the day before in UTC terms
+    let pac = local_at("America/Tijuana", utc("2026-07-01", 6, 30))
+    assert pac.date == "2026-06-30" && pac.hhmm == "23:30" && pac.dst
+    // Phoenix never changes
+    assert local_at("America/Phoenix", utc("2026-07-01", 12, 0)).hhmm == "05:00"
+    assert instant_of("America/Denver", "2026-07-01", "12:00") == utc("2026-07-01", 18, 0)
+    assert instant_of("America/Denver", "2026-01-15", "12:00") == utc("2026-01-15", 19, 0)
+}
+
+test "unsupported zones are refused with a 400, and tz can be changed on an edit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:00", utc("2026-03-10", 16, 0))
+        assert (try { let _ = add_entry(c, "x", words("peaceful"), .None, .None, .None, .None, .Some("Europe/Paris"))?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+        assert (try { let _ = add_entry(c, "x", words("peaceful"), .None, .None, .None, .None, .Some("Nowhere/Land"))?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+        let r = add_entry(c, "x", words("peaceful"), .None, .None, .None, .None, .None)?
+        let u = update_entry(c, r.entry.id, .None, .None, .None, .None, .None, .None, .Some("America/Denver"))?
+        assert u.tz == "America/Denver" && u.entry.revisions.len() == 1
+        assert u.entry.revisions[0].tz == "America/Phoenix"
+        assert u.entry.date == "2026-03-10" && u.entry.time == "09:00" && u.at == utc("2026-03-10", 15, 0)
+        let t = today_info(c, "America/Denver")
+        assert t.date == "2026-03-10" && t.tz == "America/Denver" && t.default_tz == "America/Phoenix"
+        assert t.utc_offset == "-06:00" && t.dst
+    }
+}
+
+test "every entry and revision records its source" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:00", 1000)
+        let a = add_entry(c, "first", words("peaceful"), .None, .None, .None, .Some("agent-x"), .None)?
+        assert a.entry.source == "agent-x"
+        let anon = add_entry(c, "no source", words("peaceful"), .None, .None, .None, .None, .None)?
+        assert anon.entry.source == "unknown"
+        let u = update_entry(ctx("2026-03-10", "10:00", 2000), a.entry.id, .Some("second"), .None, .None, .None, .None, .Some("page"), .None)?
+        assert u.entry.source == "page"
+        assert u.entry.revisions.len() == 1 && u.entry.revisions[0].source == "agent-x"
+        let found = search_entries(.Some("second"), .None, .None, .None, .None, .None)?
+        assert found.entries[0].source == "page"
+        assert (try { let _ = add_entry(c, "x", words("peaceful"), .None, .None, .None, .Some(std.text.repeat("a", 65)), .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+    }
+}
+
+test "a database from before source and zones is migrated in place" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, time TEXT NOT NULL, text TEXT NOT NULL, photo TEXT, created_at INTEGER NOT NULL, deleted_at INTEGER)".exec()?
+        let _ = sql"CREATE TABLE revisions(id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id INTEGER NOT NULL, rev INTEGER NOT NULL, date TEXT NOT NULL, time TEXT NOT NULL, text TEXT NOT NULL, moods TEXT NOT NULL, photo TEXT, replaced_at INTEGER NOT NULL)".exec()?
+        let _ = sql"INSERT INTO entries(date, time, text, created_at) VALUES('2026-03-10', '22:00', 'old note', 5)".exec()?
+        let _ = sql"INSERT INTO revisions(entry_id, rev, date, time, text, moods, replaced_at) VALUES(1, 1, '2026-03-10', '21:00', 'older', 'calm', 6)".exec()?
+        init_store()?
+        init_store()?
+        let d = get_day("2026-03-10")?
+        assert d.entries.len() == 1
+        let e = d.entries[0].clone()
+        assert e.source == "unknown" && e.tz == "UTC" && e.at == utc("2026-03-10", 22, 0)
+        assert e.revisions[0].source == "unknown" && e.revisions[0].at == utc("2026-03-10", 21, 0)
+    }
+}
+
+test "export carries sources, zones, revisions, moods and photo paths, and leaves out the trash" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let c = ctx("2026-03-10", "09:00", utc("2026-03-10", 16, 0))
+        let a = add_entry(c, "keep me", words("peaceful,happy"), .None, .None, .None, .Some("agent-x"), .None)?
+        let _ = update_entry(c, a.entry.id, .Some("keep me, edited"), .None, .None, .None, .None, .Some("page"), .None)?
+        let gone = add_entry(c, "trashed one", words("lonely"), .None, .None, .None, .None, .None)?
+        let _ = delete_entry(c, gone.entry.id)?
+        let doc = build_export(c, .None, .None, false)?
+        assert doc.count == 1 && doc.entries[0].revisions.len() == 1 && doc.moods.len() == 8
+        let md = export_markdown(doc)
+        assert md.contains("keep me, edited") && md.contains("agent-x") && md.contains("page") && md.contains("America/Phoenix")
+        assert !md.contains("trashed one")
+        assert build_export(c, .None, .None, true)?.count == 2
+        assert build_export(c, .Some("2026-03-11"), .None, false)?.count == 0
+        let js = export_journal(c, .Some("json"), .None, .None, .None)?
+        assert js.contains("\"source\":\"page\"") && js.contains("\"tz\":\"America/Phoenix\"")
+        let mdt = export_journal(c, .Some("markdown"), .None, .None, .None)?
+        assert mdt.contains("\"markdown\"") && mdt.contains("keep me")
+        assert (try { let _ = export_journal(c, .Some("xml"), .None, .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+    }
+}

@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Build, test and deploy tasks. Run from anywhere: scripts/dev TASK
+# (There is deliberately no mise.toml: an untrusted one breaks the `blood` shim in this folder.)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+data="$HOME/.local/share/sync-ratio"
+case "${1:-help}" in
+  test)    ./scripts/blood-nix.sh test ;;
+  check)   ./scripts/blood-nix.sh check && ./scripts/blood-nix.sh lint ;;
+  page)    ./scripts/embed-page.sh ;;
+  build)   ./scripts/embed-page.sh; mkdir -p dist; ./scripts/blood-nix.sh build -o dist/sync-ratio ;;
+  run)     # foreground on a scratch data dir (port 8492 unless SYNC_RATIO_PORT is set)
+           export SYNC_RATIO_DATA_DIR="${SYNC_RATIO_DATA_DIR:-$PWD/.scratch-data}"
+           mkdir -p "$SYNC_RATIO_DATA_DIR"; exec dist/sync-ratio ;;
+  install) # copy the binary to ~/sync-ratio, link the user unit, pin its libc, restart
+           mkdir -p "$HOME/sync-ratio" "$data"
+           install -m 755 dist/sync-ratio "$HOME/sync-ratio/sync-ratio.new"
+           mv "$HOME/sync-ratio/sync-ratio.new" "$HOME/sync-ratio/sync-ratio"
+           ln -sfn "$PWD/deploy/sync-ratio.service" "$HOME/.config/systemd/user/sync-ratio.service"
+           # The binary is linked against the glibc of the build shell. Keep that store path from
+           # being garbage-collected, or the service stops starting after a nix-collect-garbage.
+           libc=$(grep -ao '/nix/store/[a-z0-9]*-glibc-[0-9.]*-[0-9]*' dist/sync-ratio | head -1 || true)
+           if [ -n "$libc" ]; then
+             mkdir -p "$data/gcroots"
+             nix-store --add-root "$data/gcroots/glibc" -r "$libc" >/dev/null
+           fi
+           systemctl --user daemon-reload
+           systemctl --user enable sync-ratio.service
+           systemctl --user restart sync-ratio.service ;;
+  expose)  tailscale serve --bg --https="${EXPOSE_PORT:-8448}" http://127.0.0.1:8492 ;;
+  status)  systemctl --user is-active sync-ratio.service || true
+           ss -tln | grep ':8492 ' || echo "nothing listening on 8492"
+           curl -s -m 5 http://127.0.0.1:8492/healthz; echo
+           tailscale serve status 2>/dev/null | grep -A1 ":${EXPOSE_PORT:-8448}" || true ;;
+  logs)    journalctl --user -u sync-ratio -f ;;
+  *)       echo "usage: scripts/dev test|check|page|build|run|install|expose|status|logs" ;;
+esac

@@ -1,0 +1,927 @@
+/// The journal's database: schema, mood words, entries, revisions, trash and day moods.
+namespace sync_ratio
+
+const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS families(
+    name TEXT PRIMARY KEY,
+    color TEXT NOT NULL,
+    ord INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS moods(
+    word TEXT PRIMARY KEY,
+    family TEXT NOT NULL REFERENCES families(name),
+    ord INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entries(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL,
+    time TEXT NOT NULL,
+    text TEXT NOT NULL,
+    photo TEXT,
+    created_at INTEGER NOT NULL,
+    deleted_at INTEGER,
+    source TEXT NOT NULL DEFAULT 'unknown',
+    tz TEXT NOT NULL DEFAULT 'UTC',
+    at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS entries_date ON entries(date);
+CREATE TABLE IF NOT EXISTS entry_moods(
+    entry_id INTEGER NOT NULL,
+    word TEXT NOT NULL,
+    pos INTEGER NOT NULL,
+    PRIMARY KEY(entry_id, word)
+);
+CREATE TABLE IF NOT EXISTS revisions(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id INTEGER NOT NULL,
+    rev INTEGER NOT NULL,
+    date TEXT NOT NULL,
+    time TEXT NOT NULL,
+    text TEXT NOT NULL,
+    moods TEXT NOT NULL,
+    photo TEXT,
+    replaced_at INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'unknown',
+    tz TEXT NOT NULL DEFAULT 'UTC',
+    at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS revisions_entry ON revisions(entry_id);
+CREATE TABLE IF NOT EXISTS day_overrides(
+    date TEXT PRIMARY KEY,
+    family TEXT NOT NULL
+);
+"""
+
+/// The starter families: name, colour, words. Seeded once, on an empty database.
+priv const SEED: [(str, str, str); 8] = [
+    ("calm", "#4a90d9", "peaceful,relaxed,serene"),
+    ("energetic", "#f28c28", "motivated,excited,driven"),
+    ("joyful", "#f2c744", "happy,elated,playful"),
+    ("content", "#5aa469", "grateful,satisfied,hopeful"),
+    ("sad", "#4b4fa8", "lonely,down,grieving"),
+    ("anxious", "#8e5ab5", "worried,stressed,overwhelmed"),
+    ("angry", "#d64545", "irritated,frustrated,resentful"),
+    ("tired", "#8a8f98", "exhausted,bored,numb"),
+]
+
+@derive(sql.Row, Copy)
+priv struct Count { n: i64 }
+
+@derive(sql.Row)
+priv struct FamRow { name: str, color: str }
+
+@derive(sql.Row)
+priv struct WordRow { word: str, family: str, rank: i64 }
+
+@derive(sql.Row)
+priv struct EntryRow {
+    id: i64
+    date: str
+    time: str
+    text: str
+    photo: Option<str>
+    deleted_at: Option<i64>
+    source: str
+    tz: str
+    at: i64
+}
+
+@derive(sql.Row)
+priv struct TagRow { entry_id: i64, word: str, family: str }
+
+@derive(sql.Row)
+priv struct RevRow {
+    entry_id: i64
+    rev: i64
+    date: str
+    time: str
+    text: str
+    moods: str
+    photo: Option<str>
+    replaced_at: i64
+    source: str
+    tz: str
+    at: i64
+}
+
+@derive(sql.Row, Copy)
+priv struct IdRow { id: i64 }
+
+@derive(sql.Row)
+priv struct PhotoRow { photo: Option<str> }
+
+@derive(sql.Row)
+priv struct DateRow { date: str }
+
+@derive(sql.Row)
+priv struct OverrideRow { date: str, family: str }
+
+/// Families and words as stored, with each word's position inside its family.
+priv struct Palette {
+    fams: Vec<FamRow>
+    words: Vec<WordRow>
+}
+
+// Setup
+
+@derive(sql.Row, Copy)
+priv struct ColCount { n: i64 }
+
+@derive(sql.Row)
+priv struct StampRow { id: i64, date: str, time: str, tz: str }
+
+@derive(sql.Row)
+priv struct DdlRow { ddl: str }
+
+/// True when the table's CREATE statement (as SQLite stored it) names column `col`.
+priv fn has_column(table: str, col: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT sql AS ddl FROM sqlite_master WHERE type = 'table' AND name = ${table}".query_as<DdlRow>()?
+    for r in rows {
+        if r.ddl.contains("\n    $col ") || r.ddl.contains(", $col ") || r.ddl.contains(" $col TEXT") || r.ddl.contains(" $col INTEGER") { return true }
+    }
+    false
+}
+
+/// Adds the `source`, `tz` and `at` columns to databases made before they existed, then fills in
+/// `at` (the UTC instant) for old rows from their date, time and zone. The change is additive:
+/// nothing is dropped. Old rows read source "unknown" and zone UTC (their real zone
+/// was not recorded).
+priv fn migrate() needs { sql.Db } fails { sql.Error } {
+    if !has_column("entries", "source")? { let _ = sql"ALTER TABLE entries ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown'".exec()? }
+    if !has_column("revisions", "source")? { let _ = sql"ALTER TABLE revisions ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown'".exec()? }
+    if !has_column("entries", "tz")? { let _ = sql"ALTER TABLE entries ADD COLUMN tz TEXT NOT NULL DEFAULT 'UTC'".exec()? }
+    if !has_column("entries", "at")? { let _ = sql"ALTER TABLE entries ADD COLUMN at INTEGER NOT NULL DEFAULT 0".exec()? }
+    if !has_column("revisions", "tz")? { let _ = sql"ALTER TABLE revisions ADD COLUMN tz TEXT NOT NULL DEFAULT 'UTC'".exec()? }
+    if !has_column("revisions", "at")? { let _ = sql"ALTER TABLE revisions ADD COLUMN at INTEGER NOT NULL DEFAULT 0".exec()? }
+    let rows = sql"SELECT id, date, time, tz FROM entries WHERE at = 0".query_as<StampRow>()?
+    for r in rows {
+        let at = instant_of(r.tz, r.date, r.time)
+        let _ = sql"UPDATE entries SET at = ${at} WHERE id = ${r.id}".exec()?
+    }
+    let revs = sql"SELECT id, date, time, tz FROM revisions WHERE at = 0".query_as<StampRow>()?
+    for r in revs {
+        let at = instant_of(r.tz, r.date, r.time)
+        let _ = sql"UPDATE revisions SET at = ${at} WHERE id = ${r.id}".exec()?
+    }
+}
+
+/// Creates the tables, and on an empty database seeds the starter families and words.
+pub fn init_store() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+    migrate()?
+    let n = sql"SELECT count(*) AS n FROM families".query_one<Count>()?
+    if n.n == 0 {
+        for i in 0..SEED.len() {
+            let (name, color, words) = SEED[i]
+            add_family_row(name, color)?
+            for w in words.split(",") { add_word_row(w, name)? }
+        }
+    }
+}
+
+priv fn add_family_row(name: str, color: str) needs { sql.Db } fails { sql.Error } {
+    let next = sql"SELECT count(*) AS n FROM families".query_one<Count>()?
+    let _ = sql"INSERT INTO families(name, color, ord) VALUES(${name}, ${color}, ${next.n})".exec()?
+}
+
+priv fn add_word_row(word: str, family: str) needs { sql.Db } fails { sql.Error } {
+    let next = sql"SELECT count(*) AS n FROM moods".query_one<Count>()?
+    let _ = sql"INSERT INTO moods(word, family, ord) VALUES(${word}, ${family}, ${next.n})".exec()?
+}
+
+priv fn load_palette() -> Palette needs { sql.Db } fails { sql.Error } {
+    let fams = sql"SELECT name, color FROM families ORDER BY ord".query_as<FamRow>()?
+    let words = sql"""
+        SELECT m.word AS word, m.family AS family,
+        (SELECT count(*) FROM moods m2 WHERE m2.family = m.family AND m2.ord < m.ord) AS rank
+        FROM moods m ORDER BY m.ord
+        """.query_as<WordRow>()?
+    Palette { fams, words }
+}
+
+// Colours
+
+priv const HEX: str = "0123456789abcdef"
+
+priv fn hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { (b - 'A').to_u64() + 10 }
+}
+
+/// True for `#` followed by six hex digits.
+pub fn is_color(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != '#' { return false }
+    for i in 1..7 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn push_hex2(mut out: str, v: u64) {
+    out.push(HEX[(v / 16)..(v / 16 + 1)])
+    out.push(HEX[(v % 16)..(v % 16 + 1)])
+}
+
+/// `base` lightened toward white: each word's rank in its family adds 14 percent, up to 42.
+pub fn shade(base: str, rank: i64) -> str {
+    let pct: u64 = std.num.min(rank.to_u64() * 14, 42)
+    let out: str = "#"
+    for ch in 0..3 {
+        let hi = hex_val(base.byte(1 + ch * 2))
+        let lo = hex_val(base.byte(2 + ch * 2))
+        let c = hi * 16 + lo
+        let mixed = c + (255 - c) * pct / 100
+        push_hex2(mut out, mixed)
+    }
+    out
+}
+
+priv fn family_color(pal: Palette, family: str) -> str {
+    for f in pal.fams {
+        if f.name == family { return f.color.clone() }
+    }
+    "#8a8f98"
+}
+
+priv fn word_rank(pal: Palette, word: str) -> i64 {
+    for w in pal.words {
+        if w.word == word { return w.rank }
+    }
+    0
+}
+
+priv fn square_color(pal: Palette, family: str, word: Option<str>) -> str {
+    let base = family_color(pal, family)
+    if word is .Some(w) { shade(base, word_rank(pal, w)) } else { base }
+}
+
+// Mood words
+
+priv fn clean_word(raw: str) -> str fails { ToolFail } {
+    let w = std.text.lower(raw.trim())
+    if w.is_empty() || w.len() > 40 { fail bad("a mood word must be 1 to 40 characters") }
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        if !(std.text.is_ascii_alpha(b) || b == ' ' || b == '-') {
+            fail bad("mood words may hold only letters, spaces and hyphens: '$raw'")
+        }
+    }
+    w
+}
+
+priv fn clean_family(raw: str) -> str fails { ToolFail } {
+    let f = std.text.lower(raw.trim())
+    if f.is_empty() || f.len() > 30 { fail bad("a family name must be 1 to 30 characters") }
+    for i in 0..f.len() {
+        let b = f.byte(i)
+        if !(std.text.is_ascii_alpha(b) || b == ' ' || b == '-') {
+            fail bad("family names may hold only letters, spaces and hyphens: '$raw'")
+        }
+    }
+    f
+}
+
+/// Lists the mood families and words. With `word` and `family` it first adds the word, creating
+/// the family when it is new (a new family needs a `color`, `#rrggbb`). With only `family` and
+/// `color` it adds an empty family.
+pub fn list_moods(word: Option<str>, family: Option<str>, color: Option<str>) -> MoodList
+    needs { sql.Db } fails { ToolFail, sql.Error }
+{
+    if family is .Some(fraw) {
+        let fam = clean_family(fraw)?
+        let exists = sql"SELECT count(*) AS n FROM families WHERE name = ${fam}".query_one<Count>()?
+        if exists.n == 0 {
+            let .Some(c) = color else { fail bad("family '$fam' is new: give its color as #rrggbb") }
+            if !is_color(c) { fail bad("color must look like #4a90d9, got '$c'") }
+            add_family_row(fam, std.text.lower(c))?
+        }
+        if word is .Some(wraw) {
+            let w = clean_word(wraw)?
+            let have = sql"SELECT count(*) AS n FROM moods WHERE word = ${w}".query_one<Count>()?
+            if have.n > 0 { fail ToolFail { status: 409, message: "the word '$w' already exists" } }
+            add_word_row(w, fam)?
+        }
+    } else if word is .Some(_) {
+        fail bad("to add a word, also give its family")
+    }
+    mood_list()?
+}
+
+@derive(sql.Row)
+priv struct WordFam { family: str }
+
+/// Adds one mood word under a family and returns the full list. The family is created when it
+/// is new, and then `color` (`#rrggbb`) is required. Adding a word that already sits in that
+/// same family is a no-op (idempotent); the same word in another family is a 409.
+pub fn add_mood(word: str, family: str, color: Option<str>) -> MoodList
+    needs { sql.Db } fails { ToolFail, sql.Error }
+{
+    let fam = clean_family(family)?
+    let w = clean_word(word)?
+    let have = sql"SELECT family FROM moods WHERE word = ${w}".query_as<WordFam>()?
+    if have.len() > 0 {
+        if have[0].family == fam { return mood_list()? }
+        fail ToolFail { status: 409, message: "the word '$w' already belongs to the family '${have[0].family}'" }
+    }
+    list_moods(.Some(w), .Some(fam), color)?
+}
+
+priv fn mood_list() -> MoodList needs { sql.Db } fails { sql.Error } {
+    let pal = load_palette()?
+    let out: Vec<FamilyInfo> = []
+    for f in pal.fams {
+        let words: Vec<str> = []
+        for w in pal.words {
+            if w.family == f.name { words.push(w.word.clone()) }
+        }
+        out.push(FamilyInfo { name: f.name.clone(), color: f.color.clone(), words })
+    }
+    MoodList { families: out }
+}
+
+// Validation
+
+/// Normalizes `raw` to `YYYY-MM-DD`.
+priv fn clean_date(raw: str) -> str fails { ToolFail } {
+    let d = try std.time.parse_date(raw.trim())
+    match d {
+        .Ok(date) => std.time.format_date(date),
+        .Err(_) => fail bad("'$raw' is not a date: use YYYY-MM-DD"),
+    }
+}
+
+priv fn clean_time(raw: str) -> str fails { ToolFail } {
+    let t = raw.trim()
+    if t.len() != 5 || t.byte(2) != ':' { fail bad("time must look like 09:30") }
+    for i in 0..5 {
+        if i != 2 && !std.text.is_ascii_digit(t.byte(i)) { fail bad("time must look like 09:30") }
+    }
+    let h = (t.byte(0) - '0') * 10 + (t.byte(1) - '0')
+    let m = (t.byte(3) - '0') * 10 + (t.byte(4) - '0')
+    if h > 23 || m > 59 { fail bad("time must look like 09:30") }
+    t.clone()
+}
+
+priv fn day_number(date: str) -> i64 {
+    let d = try std.time.parse_date(date)
+    match d {
+        .Ok(x) => std.time.days_from_civil(x),
+        .Err(_) => 0,
+    }
+}
+
+priv fn day_text(n: i64) -> str {
+    std.time.format_date(std.time.civil_from_days(n))
+}
+
+/// Photo names are made by the server: 32 lowercase hex digits, a dot, and jpg, png, gif or webp.
+pub fn is_photo_name(name: str) -> bool {
+    let dot = name.find(".") ?? 0
+    if dot != 32 { return false }
+    for i in 0..32 {
+        if !std.enc.is_lower_hex_byte(name.byte(i)) { return false }
+    }
+    let ext: view str = name[33..]
+    ext == "jpg" || ext == "png" || ext == "gif" || ext == "webp"
+}
+
+/// The file path for a stored photo name, after checking the file exists.
+priv fn photo_path(ctx: Ctx, name: str) -> str needs { std.sys.Fs } fails { ToolFail } {
+    if !is_photo_name(name) { fail bad("'$name' is not a photo name; upload the photo first and use the returned name") }
+    let path = std.path.join(ctx.photo_dir, name)
+    let there = try std.sys.Fs.exists(path)
+    match there {
+        .Ok(true) => path,
+        _ => fail bad("no uploaded photo named '$name'"),
+    }
+}
+
+/// Checks each word exists, drops repeats, keeps the given order.
+priv fn clean_moods(raw: Vec<str>) -> Vec<str> needs { sql.Db } fails { ToolFail, sql.Error } {
+    if raw.is_empty() { fail bad("an entry needs at least one mood word (see list_moods)") }
+    let out: Vec<str> = []
+    let unknown: Vec<str> = []
+    for r in raw {
+        let w = std.text.lower(r.trim())
+        let have = sql"SELECT count(*) AS n FROM moods WHERE word = ${w}".query_one<Count>()?
+        if have.n == 0 {
+            unknown.push(w)
+        } else if !out.contains(w) {
+            out.push(w)
+        }
+    }
+    if !unknown.is_empty() {
+        fail bad("unknown mood words: ${std.text.join(unknown, ", ")}. Use list_moods to see the words, or add one there first")
+    }
+    out
+}
+
+// Loading entries
+
+priv fn split_words(joined: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if joined.is_empty() { return out }
+    for w in joined.split(",") { out.push(w.clone()) }
+    out
+}
+
+priv fn photo_url(photo: Option<str>) -> Option<str> {
+    if photo is .Some(p) {
+        let name = last_segment(p)
+        .Some("/photos/$name")
+    } else {
+        .None
+    }
+}
+
+priv fn last_segment(path: str) -> str {
+    let n = path.len()
+    loop (i: u64 = n) {
+        if i == 0 { break path.clone() }
+        if path.byte(i - 1) == '/' { break path[i..].clone() }
+        continue(i - 1)
+    }
+}
+
+/// Builds entries (oldest to newest) from `rows`, with their mood tags and revisions.
+priv fn assemble(rows: Vec<EntryRow>, tags: Vec<TagRow>, revs: Vec<RevRow>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for r in rows {
+        let moods: Vec<MoodTag> = []
+        for t in tags {
+            if t.entry_id == r.id { moods.push(MoodTag { word: t.word.clone(), family: t.family.clone() }) }
+        }
+        let history: Vec<Revision> = []
+        for v in revs {
+            if v.entry_id == r.id {
+                history.push(Revision {
+                    rev: v.rev,
+                    date: v.date.clone(),
+                    time: v.time.clone(),
+                    text: v.text.clone(),
+                    moods: split_words(v.moods),
+                    photo: v.photo.clone(),
+                    replaced_at: v.replaced_at,
+                    source: v.source.clone(),
+                    tz: v.tz.clone(),
+                    at: v.at,
+                })
+            }
+        }
+        out.push(Entry {
+            id: r.id,
+            date: r.date.clone(),
+            time: r.time.clone(),
+            text: r.text.clone(),
+            moods,
+            photo: r.photo.clone(),
+            photo_url: photo_url(r.photo),
+            edited: !history.is_empty(),
+            revision: history.len().to_i64() + 1,
+            revisions: history,
+            deleted_at: r.deleted_at,
+            source: r.source.clone(),
+            tz: r.tz.clone(),
+            at: r.at,
+            utc_offset: offset_text(local_at(r.tz, r.at).offset_min),
+        })
+    }
+    out
+}
+
+/// Entries of `from..=to` that are not in the trash, ordered by date, time, then id.
+priv fn entries_between(from: str, to: str) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, date, time, text, photo, deleted_at, source, tz, at FROM entries
+        WHERE date >= ${from} AND date <= ${to} AND deleted_at IS NULL ORDER BY date, time, id
+        """.query_as<EntryRow>()?
+    let tags = sql"""
+        SELECT em.entry_id AS entry_id, em.word AS word, m.family AS family
+        FROM entry_moods em JOIN moods m ON m.word = em.word
+        JOIN entries e ON e.id = em.entry_id
+        WHERE e.date >= ${from} AND e.date <= ${to} AND e.deleted_at IS NULL
+        ORDER BY em.entry_id, em.pos
+        """.query_as<TagRow>()?
+    let revs = sql"""
+        SELECT r.entry_id AS entry_id, r.rev AS rev, r.date AS date, r.time AS time, r.text AS text,
+        r.moods AS moods, r.photo AS photo, r.replaced_at AS replaced_at, r.source AS source, r.tz AS tz, r.at AS at
+        FROM revisions r JOIN entries e ON e.id = r.entry_id
+        WHERE e.date >= ${from} AND e.date <= ${to} AND e.deleted_at IS NULL
+        ORDER BY r.entry_id, r.rev
+        """.query_as<RevRow>()?
+    assemble(rows, tags, revs)
+}
+
+/// One entry by id, in the trash or not.
+priv fn entry_by_id(id: i64) -> Option<Entry> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, date, time, text, photo, deleted_at, source, tz, at FROM entries WHERE id = ${id}".query_as<EntryRow>()?
+    if rows.is_empty() { return .None }
+    let tags = sql"""
+        SELECT em.entry_id AS entry_id, em.word AS word, m.family AS family
+        FROM entry_moods em JOIN moods m ON m.word = em.word
+        WHERE em.entry_id = ${id} ORDER BY em.pos
+        """.query_as<TagRow>()?
+    let revs = sql"""
+        SELECT entry_id, rev, date, time, text, moods, photo, replaced_at, source, tz, at
+        FROM revisions WHERE entry_id = ${id} ORDER BY rev
+        """.query_as<RevRow>()?
+    let built = assemble(rows, tags, revs)
+    built.get_cloned(0)
+}
+
+// The main mood of a day
+
+priv struct Verdict {
+    counts: Vec<FamilyCount>
+    family: Option<str>
+    word: Option<str>
+}
+
+priv fn bump(mut counts: Vec<FamilyCount>, family: str) {
+    for c in mut counts {
+        if c.family == family {
+            c.count += 1
+            return
+        }
+    }
+    counts.push(FamilyCount { family: family.clone(), count: 1 })
+}
+
+/// Counts each family once per entry (an entry with two calm words is one calm vote). The family
+/// with the most votes wins. On a tie, the family of the latest entry (by time, then id) that
+/// holds a tied family wins, taking that entry's first-listed word when it holds several. The
+/// dominant word is the winning family's most used word, a tie going to the latest entry's.
+priv fn judge(entries: [Entry]) -> Verdict {
+    let counts: Vec<FamilyCount> = []
+    for e in entries {
+        let seen: Vec<str> = []
+        for m in e.moods {
+            if !seen.contains(m.family) {
+                seen.push(m.family.clone())
+                bump(mut counts, m.family)
+            }
+        }
+    }
+    if counts.is_empty() { return Verdict { counts, family: .None, word: .None } }
+    let best: u64 = 0
+    for c in counts { if c.count > best { best = c.count } }
+    let tied: Vec<str> = []
+    for c in counts { if c.count == best { tied.push(c.family.clone()) } }
+    let winner = tied[0].clone()
+    if tied.len() > 1 {
+        let found = false
+        for back in 0..entries.len() {
+            let e = entries[entries.len() - 1 - back]
+            for m in e.moods {
+                if !found && tied.contains(m.family) {
+                    winner = m.family.clone()
+                    found = true
+                }
+            }
+        }
+    }
+    let used: Vec<(str, u64)> = []
+    for e in entries {
+        for m in e.moods {
+            if m.family == winner {
+                let at = used.find_index { u => u.0 == m.word }
+                if at is .Some(i) {
+                    used[i].1 += 1
+                } else {
+                    used.push((m.word.clone(), 1))
+                }
+            }
+        }
+    }
+    let top: u64 = 0
+    for u in used { if u.1 > top { top = u.1 } }
+    let word = ""
+    let got = false
+    for back in 0..entries.len() {
+        let e = entries[entries.len() - 1 - back]
+        for m in e.moods {
+            if !got && m.family == winner {
+                let at = used.find_index { u => u.0 == m.word }
+                if at is .Some(i) {
+                    if used[i].1 == top {
+                        word = m.word.clone()
+                        got = true
+                    }
+                }
+            }
+        }
+    }
+    Verdict { counts, family: .Some(winner), word: if got { .Some(word) } else { .None } }
+}
+
+priv fn override_of(date: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT date, family FROM day_overrides WHERE date = ${date}".query_as<OverrideRow>()?
+    if rows.is_empty() { .None } else { .Some(rows[0].family.clone()) }
+}
+
+priv fn build_day(date: str, entries: Vec<Entry>, pal: Palette) -> Day needs { sql.Db } fails { sql.Error } {
+    let v = judge(entries)
+    let over = override_of(date)?
+    let main: Option<MainMood> = if over is .Some(f) {
+        .Some(MainMood { family: f.clone(), color: family_color(pal, f), word: .None, source: "override" })
+    } else if v.family is .Some(f) {
+        .Some(MainMood { family: f.clone(), color: square_color(pal, f, v.word), word: v.word.clone(), source: "computed" })
+    } else {
+        .None
+    }
+    Day { date: date.clone(), main_mood: main, day_override: over, family_counts: v.counts, entries: entries.clone() }
+}
+
+/// The day's entries, main mood and family counts.
+pub fn get_day(date: str) -> Day needs { sql.Db } fails { ToolFail, sql.Error } {
+    let d = clean_date(date)?
+    let pal = load_palette()?
+    let entries = entries_between(d, d)?
+    build_day(d, entries, pal)?
+}
+
+// Entries
+
+/// The `source` of a write: who saved it. Empty or missing means "unknown".
+pub fn clean_source(raw: Option<str>) -> str fails { ToolFail } {
+    let s = if raw is .Some(r) { r.trim() } else { "" }
+    if s.is_empty() { return "unknown" }
+    if s.len() > 64 { fail bad("source is at most 64 characters") }
+    s
+}
+
+/// A validated zone name: `tz` if given, else the server's default zone.
+pub fn clean_tz(ctx: Ctx, tz: Option<str>) -> str fails { ToolFail } {
+    if tz is .Some(raw) {
+        let z = raw.trim()
+        if z.is_empty() { return ctx.zone.clone() }
+        if !zone_known(z) { fail bad("unsupported time zone '$z'. Supported: ${zone_names()}") }
+        return z.clone()
+    }
+    ctx.zone.clone()
+}
+
+/// Adds an entry. `tz` (IANA name; default is the server's zone) is the zone the writer is in.
+/// Without `date` the entry lands on today in that zone; without `time` it gets the current time
+/// there for today, or 12:00 for a past day. The entry stores its local date and time, its zone and
+/// the matching UTC instant. A date after today in that zone is refused. `source` names who wrote it.
+pub fn add_entry(ctx: Ctx, text: str, moods: Vec<str>, date: Option<str>, time: Option<str>, photo: Option<str>, source: Option<str>, tz: Option<str>) -> EntryResult
+    needs { sql.Db, std.sys.Fs } fails { ToolFail, sql.Error }
+{
+    let words = clean_moods(moods)?
+    let src = clean_source(source)?
+    let zone = clean_tz(ctx, tz)?
+    let now = now_in(ctx, zone)
+    let defaulted = date is .None
+    let d = if date is .Some(raw) { clean_date(raw)? } else { now.date.clone() }
+    if d > now.date { fail bad("$d is in the future; today is ${now.date} in $zone") }
+    let t = if time is .Some(raw) { clean_time(raw)? } else if d == now.date { now.hhmm.clone() } else { "12:00" }
+    let at = if date is .None && time is .None { ctx.now_s } else { instant_of(zone, d, t) }
+    let p: Option<str> = if photo is .Some(name) { .Some(photo_path(ctx, name)?) } else { .None }
+    let made = sql"""
+        INSERT INTO entries(date, time, text, photo, created_at, source, tz, at)
+        VALUES(${d}, ${t}, ${text}, ${p}, ${ctx.now_s}, ${src}, ${zone}, ${at}) RETURNING id
+        """.returning_one<IdRow>()?
+    save_moods(made.id, words)?
+    let .Some(entry) = entry_by_id(made.id)? else { fail ToolFail { status: 500, message: "entry vanished" } }
+    EntryResult { day: get_day(d)?, entry, date: d.clone(), tz: zone.clone(), at, date_defaulted: defaulted }
+}
+
+priv fn save_moods(id: i64, words: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM entry_moods WHERE entry_id = ${id}".exec()?
+    for i in 0..words.len() {
+        let pos = i.to_i64()
+        let w = words[i].clone()
+        let _ = sql"INSERT INTO entry_moods(entry_id, word, pos) VALUES(${id}, ${w}, ${pos})".exec()?
+    }
+}
+
+priv fn live_entry(id: i64) -> Entry needs { sql.Db } fails { ToolFail, sql.Error } {
+    let found = entry_by_id(id)?
+    let .Some(e) = found else { fail missing("no entry with id $id") }
+    if e.deleted_at is .Some(_) { fail missing("entry $id is in the trash; restore_entry brings it back") }
+    e
+}
+
+priv fn word_list(e: Entry) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in e.moods { out.push(m.word.clone()) }
+    out
+}
+
+/// Changes any of an entry's text, moods, date, time, zone or photo. The earlier version is kept as a
+/// revision. `photo` of an empty string removes the photo. A call that changes nothing makes no
+/// revision.
+pub fn update_entry(ctx: Ctx, id: i64, text: Option<str>, moods: Option<Vec<str>>, date: Option<str>, time: Option<str>, photo: Option<str>, source: Option<str>, tz: Option<str>) -> EntryResult
+    needs { sql.Db, std.sys.Fs } fails { ToolFail, sql.Error }
+{
+    let old = live_entry(id)?
+    let src = clean_source(source)?
+    let new_text = if text is .Some(t) { t.clone() } else { old.text.clone() }
+    let new_words = if moods is .Some(m) { clean_moods(m)? } else { word_list(old) }
+    let new_date = if date is .Some(raw) { clean_date(raw)? } else { old.date.clone() }
+    let new_tz = if tz is .Some(_) { clean_tz(ctx, tz)? } else { old.tz.clone() }
+    let today_there = now_in(ctx, new_tz).date
+    if new_date > today_there { fail bad("$new_date is in the future; today is $today_there in $new_tz") }
+    let new_time = if time is .Some(raw) { clean_time(raw)? } else { old.time.clone() }
+    let new_photo: Option<str> = if photo is .Some(name) {
+        if name.is_empty() { .None } else { .Some(photo_path(ctx, name)?) }
+    } else {
+        old.photo.clone()
+    }
+    let same = new_text == old.text && new_words == word_list(old) && new_date == old.date
+        && new_time == old.time && new_photo == old.photo && new_tz == old.tz
+    if !same {
+        let joined = std.text.join(word_list(old), ",")
+        let new_at = if new_date == old.date && new_time == old.time && new_tz == old.tz { old.at } else { instant_of(new_tz, new_date, new_time) }
+        let _ = sql"""
+        INSERT INTO revisions(entry_id, rev, date, time, text, moods, photo, replaced_at, source, tz, at)
+            VALUES(${id}, ${old.revision}, ${old.date}, ${old.time}, ${old.text}, ${joined}, ${old.photo}, ${ctx.now_s}, ${old.source}, ${old.tz}, ${old.at})
+        """.exec()?
+        let _ = sql"""
+        UPDATE entries SET date = ${new_date}, time = ${new_time}, text = ${new_text}, photo = ${new_photo}, source = ${src}, tz = ${new_tz}, at = ${new_at}
+            WHERE id = ${id}
+        """.exec()?
+        save_moods(id, new_words)?
+    }
+    let .Some(entry) = entry_by_id(id)? else { fail missing("no entry with id $id") }
+    EntryResult { day: get_day(new_date)?, date: new_date.clone(), tz: new_tz.clone(), at: entry.at, entry, date_defaulted: false }
+}
+
+/// Moves an entry to the trash. It stays restorable for 30 days.
+pub fn delete_entry(ctx: Ctx, id: i64) -> Trashed needs { sql.Db, std.sys.Fs } fails { ToolFail, sql.Error } {
+    let _ = live_entry(id)?
+    let _ = sql"UPDATE entries SET deleted_at = ${ctx.now_s} WHERE id = ${id}".exec()?
+    purge_old(ctx)?
+    Trashed { id, deleted_at: ctx.now_s, purge_after: ctx.now_s + TRASH_DAYS * 86400 }
+}
+
+/// Brings an entry back from the trash.
+pub fn restore_entry(ctx: Ctx, id: i64) -> EntryResult needs { sql.Db, std.sys.Fs } fails { ToolFail, sql.Error } {
+    purge_old(ctx)?
+    let found = entry_by_id(id)?
+    let .Some(e) = found else { fail missing("no entry with id $id (it may have been purged after $TRASH_DAYS days)") }
+    if e.deleted_at is .None { fail ToolFail { status: 409, message: "entry $id is not in the trash" } }
+    let _ = sql"UPDATE entries SET deleted_at = NULL WHERE id = ${id}".exec()?
+    let .Some(back) = entry_by_id(id)? else { fail missing("no entry with id $id") }
+    let day = get_day(back.date)?
+    EntryResult { day, date: back.date.clone(), tz: back.tz.clone(), at: back.at, entry: back, date_defaulted: false }
+}
+
+/// Entries in the trash, newest deletion first.
+pub fn list_trash(ctx: Ctx) -> Found needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    purge_old(ctx)?
+    let rows = sql"""
+        SELECT id, date, time, text, photo, deleted_at, source, tz, at FROM entries
+        WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC
+        """.query_as<EntryRow>()?
+    let out: Vec<Entry> = []
+    for r in rows {
+        if entry_by_id(r.id)? is .Some(e) { out.push(e) }
+    }
+    Found { count: out.len(), entries: out }
+}
+
+/// Removes entries that have been in the trash longer than 30 days, with their revisions, mood
+/// links and (when no other entry or revision uses it) their photo file.
+pub fn purge_old(ctx: Ctx) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let cutoff = ctx.now_s - TRASH_DAYS * 86400
+    let old = sql"SELECT id FROM entries WHERE deleted_at IS NOT NULL AND deleted_at < ${cutoff}".query_as<IdRow>()?
+    for o in old {
+        let photos = sql"""
+        SELECT photo FROM entries WHERE id = ${o.id} AND photo IS NOT NULL
+            UNION SELECT photo FROM revisions WHERE entry_id = ${o.id} AND photo IS NOT NULL
+        """.query_as<PhotoRow>()?
+        let _ = sql"DELETE FROM entry_moods WHERE entry_id = ${o.id}".exec()?
+        let _ = sql"DELETE FROM revisions WHERE entry_id = ${o.id}".exec()?
+        let _ = sql"DELETE FROM entries WHERE id = ${o.id}".exec()?
+        for p in photos {
+            if p.photo is .Some(path) {
+                let users = sql"""
+        SELECT (SELECT count(*) FROM entries WHERE photo = ${path})
+                    + (SELECT count(*) FROM revisions WHERE photo = ${path}) AS n
+        """.query_one<Count>()?
+                if users.n == 0 { std.sys.Fs.remove(path) ?? () }
+            }
+        }
+    }
+}
+
+// Day moods
+
+/// Sets the day's main mood by hand to `family`, or clears the override when `family` is empty
+/// or missing. An override stays when later entries arrive.
+pub fn set_day_mood(date: str, family: Option<str>) -> Day needs { sql.Db } fails { ToolFail, sql.Error } {
+    let d = clean_date(date)?
+    let fam = if family is .Some(f) { std.text.lower(f.trim()) } else { "" }
+    if fam.is_empty() {
+        let _ = sql"DELETE FROM day_overrides WHERE date = ${d}".exec()?
+    } else {
+        let have = sql"SELECT count(*) AS n FROM families WHERE name = ${fam}".query_one<Count>()?
+        if have.n == 0 { fail bad("unknown family '$fam' (see list_moods)") }
+        let _ = sql"INSERT OR REPLACE INTO day_overrides(date, family) VALUES(${d}, ${fam})".exec()?
+    }
+    get_day(d)?
+}
+
+// Ranges
+
+/// Main mood and family counts for each day of `from..=to` that has entries or an override.
+pub fn get_range(from: str, to: str) -> Range needs { sql.Db } fails { ToolFail, sql.Error } {
+    let a = clean_date(from)?
+    let b = clean_date(to)?
+    if a > b { fail bad("from must not be after to") }
+    if day_number(b) - day_number(a) > 3700 { fail bad("a range can span at most 3700 days") }
+    let pal = load_palette()?
+    let all = entries_between(a, b)?
+    let overs = sql"SELECT date, family FROM day_overrides WHERE date >= ${a} AND date <= ${b} ORDER BY date".query_as<OverrideRow>()?
+    let dates: Vec<str> = []
+    for e in all { if !dates.contains(e.date) { dates.push(e.date.clone()) } }
+    for o in overs { if !dates.contains(o.date) { dates.push(o.date.clone()) } }
+    dates.sort()
+    let days: Vec<DayDot> = []
+    for date in dates {
+        let mine: Vec<Entry> = []
+        for e in all { if e.date == date { mine.push(e.clone()) } }
+        let day = build_day(date, mine, pal)?
+        let fam: Option<str> = if day.main_mood is .Some(m) { .Some(m.family.clone()) } else { .None }
+        let col: Option<str> = if day.main_mood is .Some(m) { .Some(m.color.clone()) } else { .None }
+        let wd: Option<str> = if day.main_mood is .Some(m) { m.word.clone() } else { .None }
+        days.push(DayDot {
+            date: date.clone(),
+            main_mood: fam,
+            color: col,
+            word: wd,
+            overridden: day.day_override.is_some(),
+            entries: day.entries.len(),
+            family_counts: day.family_counts.clone(),
+        })
+    }
+    Range { from: a, to: b, days }
+}
+
+/// Days from `from` (default: the earliest entry) to `to` (default: yesterday) with no entry.
+pub fn missed_days(ctx: Ctx, from: Option<str>, to: Option<str>) -> Missed needs { sql.Db } fails { ToolFail, sql.Error } {
+    let last = if to is .Some(raw) { clean_date(raw)? } else { day_text(day_number(ctx.today) - 1) }
+    let first: str = if from is .Some(raw) {
+        clean_date(raw)?
+    } else {
+        let rows = sql"SELECT min(date) AS date FROM entries WHERE deleted_at IS NULL".query_as<OptDate>()?
+        if rows[0].date is .Some(d) { d.clone() } else { last.clone() }
+    }
+    if first > last { return Missed { from: first, to: last, count: 0, missed: [] } }
+    if day_number(last) - day_number(first) > 3700 { fail bad("a range can span at most 3700 days") }
+    let have = sql"""
+        SELECT DISTINCT date FROM entries WHERE date >= ${first} AND date <= ${last}
+        AND deleted_at IS NULL ORDER BY date
+        """.query_as<DateRow>()?
+    let missed: Vec<str> = []
+    for n in day_number(first)..=day_number(last) {
+        let day = day_text(n)
+        let hit = have.find_index { r => r.date == day }
+        if hit.is_none() { missed.push(day) }
+    }
+    Missed { from: first, to: last, count: missed.len(), missed }
+}
+
+@derive(sql.Row)
+priv struct OptDate { date: Option<str> }
+
+// Search
+
+/// Entries matching all given filters: `query` (text, ignoring case), `mood` (an exact word),
+/// `family`, and a date range. Newest first, at most `limit` (default 50, up to 500).
+pub fn search_entries(query: Option<str>, mood: Option<str>, family: Option<str>, from: Option<str>, to: Option<str>, limit: Option<i64>) -> Found
+    needs { sql.Db } fails { ToolFail, sql.Error }
+{
+    let lo = if from is .Some(raw) { clean_date(raw)? } else { "0000-01-01" }
+    let hi = if to is .Some(raw) { clean_date(raw)? } else { "9999-12-31" }
+    let cap = std.num.clamp(limit ?? 50, 1, 500)
+    let like = if query is .Some(t) { like_pattern(t) } else { "%" }
+    let w = if mood is .Some(m) { std.text.lower(m.trim()) } else { "" }
+    let f = if family is .Some(x) { std.text.lower(x.trim()) } else { "" }
+    let rows = sql"""
+        SELECT e.id AS id, e.date AS date, e.time AS time, e.text AS text, e.photo AS photo, e.deleted_at AS deleted_at, e.source AS source, e.tz AS tz, e.at AS at
+        FROM entries e WHERE e.deleted_at IS NULL AND e.date >= ${lo} AND e.date <= ${hi}
+        AND e.text LIKE ${like} ESCAPE '!'
+        AND (${w} = '' OR e.id IN (SELECT em.entry_id FROM entry_moods em WHERE em.word = ${w}))
+        AND (${f} = '' OR e.id IN (SELECT em.entry_id FROM entry_moods em JOIN moods m ON m.word = em.word WHERE m.family = ${f}))
+        ORDER BY e.date DESC, e.time DESC, e.id DESC LIMIT ${cap}
+        """.query_as<EntryRow>()?
+    let out: Vec<Entry> = []
+    for r in rows {
+        if entry_by_id(r.id)? is .Some(e) { out.push(e) }
+    }
+    Found { count: out.len(), entries: out }
+}
+
+/// `%text%` for LIKE, with `%`, `_` and `!` escaped by `!`.
+priv fn like_pattern(text: str) -> str {
+    let out: str = "%"
+    for c in text.chars() {
+        if c == '%' || c == '_' || c == '!' { out.push("!") }
+        std.text.push_char(mut out, c)
+    }
+    out.push("%")
+    out
+}

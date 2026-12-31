@@ -1,0 +1,102 @@
+/// Export: every entry (with source, zone, revisions and moods), the mood list and photo paths,
+/// as JSON or Markdown. Photo files are referenced by path, never copied into the export.
+namespace sync_ratio
+
+@derive(std.Json)
+pub struct ExportDoc {
+    /// When the export was made, UTC seconds since 1970.
+    pub exported_at: i64
+    pub default_tz: str
+    pub from: Option<str>
+    pub to: Option<str>
+    pub include_trashed: bool
+    pub moods: Vec<FamilyInfo>
+    pub count: u64
+    pub entries: Vec<Entry>
+}
+
+@derive(std.Json)
+pub struct MarkdownExport {
+    pub format: str
+    pub filename: str
+    pub markdown: str
+}
+
+/// Gathers the export: entries from `from` to `to` (YYYY-MM-DD, both optional), oldest first.
+/// Trashed entries are left out unless `include_trashed`.
+pub fn build_export(ctx: Ctx, from: Option<str>, to: Option<str>, include_trashed: bool) -> ExportDoc
+    needs { sql.Db } fails { ToolFail, sql.Error }
+{
+    let lo = if from is .Some(raw) { clean_date(raw)? } else { "0000-01-01" }
+    let hi = if to is .Some(raw) { clean_date(raw)? } else { "9999-12-31" }
+    let keep_trashed: i64 = if include_trashed { 1 } else { 0 }
+    let rows = sql"""
+        SELECT id, date, time, text, photo, deleted_at, source, tz, at FROM entries
+        WHERE date >= ${lo} AND date <= ${hi} AND (${keep_trashed} = 1 OR deleted_at IS NULL)
+        ORDER BY date, time, id
+        """.query_as<EntryRow>()?
+    let entries: Vec<Entry> = []
+    for r in rows {
+        if entry_by_id(r.id)? is .Some(e) { entries.push(e) }
+    }
+    ExportDoc {
+        exported_at: ctx.now_s,
+        default_tz: ctx.zone.clone(),
+        from: from.clone(),
+        to: to.clone(),
+        include_trashed,
+        moods: mood_list()?.families,
+        count: entries.len(),
+        entries,
+    }
+}
+
+priv fn words_of(e: Entry) -> str {
+    let out: Vec<str> = []
+    for m in e.moods { out.push("${m.word} (${m.family})") }
+    std.text.join(out, ", ")
+}
+
+/// The Markdown form of `doc`.
+pub fn export_markdown(doc: ExportDoc) -> str {
+    let out: str = "# Sync Ratio journal\n\n"
+    out.push("Exported at UTC instant ${doc.exported_at}. ${doc.count} entries. Times are each entry's own local time in the zone shown.\n\n")
+    out.push("## Mood words\n\n")
+    for f in doc.moods {
+        out.push("- ${f.name} (${f.color}): ${std.text.join(f.words, ", ")}\n")
+    }
+    out.push("\n")
+    let day = ""
+    for e in doc.entries {
+        if e.date != day {
+            day = e.date.clone()
+            out.push("\n## ${day}\n\n")
+        }
+        let trashed = if e.deleted_at is .Some(_) { " [in trash]" } else { "" }
+        out.push("### ${e.time} ${e.tz} (UTC${e.utc_offset}), entry ${e.id}$trashed\n\n")
+        out.push("- Moods: ${words_of(e)}\n- Written by: ${e.source}\n- UTC instant: ${e.at}\n")
+        if e.photo is .Some(p) { out.push("- Photo: $p\n") }
+        out.push("\n")
+        if !e.text.is_empty() { out.push("${e.text}\n\n") }
+        for r in e.revisions {
+            out.push("> Earlier version ${r.rev} (${r.date} ${r.time} ${r.tz}, written by ${r.source}; moods: ${std.text.join(r.moods, ", ")})\n")
+            for line in r.text.split("\n") { out.push("> $line\n") }
+            if r.photo is .Some(p) { out.push("> Photo: $p\n") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// The `export_journal` tool: `format` is `json` or `markdown`.
+pub fn export_journal(ctx: Ctx, format: Option<str>, from: Option<str>, to: Option<str>, include_trashed: Option<bool>) -> str
+    needs { sql.Db } fails { ToolFail, sql.Error }
+{
+    let fmt = std.text.lower((format ?? "json").trim())
+    let doc = build_export(ctx, from, to, include_trashed ?? false)?
+    if fmt == "json" { return std.json.encode(doc) }
+    if fmt == "markdown" || fmt == "md" {
+        return std.json.encode(MarkdownExport { format: "markdown", filename: "sync-ratio.md", markdown: export_markdown(doc) })
+    }
+    fail bad("format must be json or markdown")
+}

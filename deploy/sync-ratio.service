@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync Ratio mood journal (loopback 8492)
+
+[Service]
+ExecStart=%h/sync-ratio/sync-ratio
+Environment=SYNC_RATIO_PORT=8492
+# Environment=SYNC_RATIO_DEFAULT_TZ=Area/City
+# Environment=SYNC_RATIO_DATA_DIR=%h/.local/share/sync-ratio
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

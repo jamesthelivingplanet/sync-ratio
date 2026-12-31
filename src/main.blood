@@ -1,0 +1,62 @@
+/// Sync Ratio: a mood journal served over HTTP as a page, a UTCP tool manual and an MCP endpoint.
+///
+/// Settings come from the environment: `SYNC_RATIO_DATA_DIR` (default `~/.local/share/sync-ratio`),
+/// `SYNC_RATIO_DEFAULT_TZ` (IANA zone for callers that name none, default UTC),
+/// `SYNC_RATIO_PORT` (default 8492, loopback only) and `SYNC_RATIO_PUBLIC_BASE_URL` (optional;
+/// otherwise the UTCP manual is built from the request's Host header).
+namespace sync_ratio
+
+priv const DEFAULT_PORT: u16 = 8492
+
+priv fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SYNC_RATIO_DATA_DIR") is .Some(d) { return d.clone() }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".local/share/sync-ratio")
+}
+
+priv fn port() -> u16 needs { std.sys.Env } {
+    if std.sys.Env.var("SYNC_RATIO_PORT") is .Some(p) {
+        let n: Option<u64> = try std.num.parse_u64(p)
+        if n is .Some(v) && v > 0 && v < 65536 { return v.to_u16() }
+    }
+    DEFAULT_PORT
+}
+
+/// The zone used when a caller names none: `SYNC_RATIO_DEFAULT_TZ`, else UTC.
+priv fn default_tz() -> str needs { std.sys.Env } {
+    std.sys.Env.var("SYNC_RATIO_DEFAULT_TZ") ?? DEFAULT_ZONE
+}
+
+priv fn serve_all() needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    let tz = default_tz()
+    if !zone_known(tz) {
+        std.sys.Stdio.eprintln("sync-ratio: SYNC_RATIO_DEFAULT_TZ is not a supported zone: ${zone_names()}")
+        return
+    }
+    let dir = data_dir()
+    let photos = std.path.join(dir, "photos")
+    let base = std.sys.Env.var("SYNC_RATIO_PUBLIC_BASE_URL") ?? ""
+    std.sys.Fs.make_dir_all(photos)?
+    provide { sql.sqlite.Open(std.path.join(dir, "sync-ratio.db"), .{}) } {
+        init_store()?
+        purge_old(make_ctx(photos, tz))?
+        let listener = http.listen(port())?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let opts = http.ServeOptions { config: http.Config { max_body: MAX_PHOTO_BYTES + 65536 } }
+        provide { App.SyncRatio(photos, base, tz) } {
+            http.serve_on_signals(listener, signals, opts, { _ => .Continue })?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        provide { std.sys.Host } { serve_all()? }
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("sync-ratio: could not start (file or network error)"); 1 }
+        _ => { std.sys.Stdio.eprintln("sync-ratio: stopped on an internal error"); 1 }
+    }
+}

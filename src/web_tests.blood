@@ -1,0 +1,174 @@
+namespace sync_ratio
+
+priv fn tctx() -> Ctx {
+    Ctx { photo_dir: "/photos", today: "2026-03-10", hhmm: "09:15", zone: "America/Phoenix", now_s: 1000 }
+}
+
+priv fn body_of(r: http.Response) -> str {
+    if r.body is .Text(t) { t.clone() } else { "" }
+}
+
+priv fn status_of(f: Result<str, ToolFail>) -> i64 {
+    match f {
+        .Ok(_) => 0,
+        .Err(e) => e.status.to_i64(),
+    }
+}
+
+priv fn valid_json(text: str) -> bool {
+    let r = try std.json.format_pretty(text)
+    r.is_ok()
+}
+
+test "every registered tool is dispatched and has a valid schema" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let defs = tool_defs()
+        assert defs.len() == 14
+        for d in defs {
+            assert has_tool(d.name)
+            assert valid_json(d.schema)
+            assert !d.description.is_empty()
+            let r = try call_tool(tctx(), d.name, "{}")
+            let msg = match r { .Ok(_) => "", .Err(e) => e.message.clone() }
+            assert !msg.starts_with("no tool named")
+            let parsed = try mcp.Schema.parse(d.schema)
+            assert parsed.is_ok()
+        }
+        assert !has_tool("nope")
+        assert status_of(try call_tool(tctx(), "nope", "{}")) == 404
+        assert status_of(try call_tool(tctx(), "get_day", "not json")) == 400
+        assert status_of(try call_tool(tctx(), "delete_entry", "{}")) == 400
+    }
+}
+
+test "the UTCP manual lists every tool once with its call template" {
+    let manual = utcp_manual("https://example.test:8448/", "America/Phoenix")
+    assert valid_json(manual)
+    assert manual.contains("\"utcp_version\":\"1.0.0\"")
+    for d in tool_defs() {
+        assert manual.contains("\"name\":\"${d.name}\"")
+        assert manual.contains("\"url\":\"https://example.test:8448/tools/${d.name}\"")
+    }
+    assert manual.contains("\"body_field\":\"body\"")
+    assert manual.contains("\"call_template_type\":\"http\"")
+}
+
+test "MCP initialize, tools/list and tools/call work without a session" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let init = mcp_exchange(tctx(), r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)?
+        assert init is .Some(t) && t.contains("\"protocolVersion\":\"2025-06-18\"") && t.contains("\"name\":\"sync-ratio\"") && t.contains("\"tools\"")
+        let note = mcp_exchange(tctx(), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?
+        assert note.is_none()
+        let list = mcp_exchange(tctx(), r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)?
+        assert list is .Some(t) && valid_json(t)
+        for d in tool_defs() {
+            assert list is .Some(t) && t.contains("\"name\":\"${d.name}\"") && t.contains("\"inputSchema\"")
+        }
+        let add = mcp_exchange(tctx(), r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_entry","arguments":{"text":"via mcp","moods":["happy"]}}}"#)?
+        assert add is .Some(t) && t.contains("via mcp") && !t.contains("\"isError\":true")
+        let bad = mcp_exchange(tctx(), r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add_entry","arguments":{"moods":["nope"]}}}"#)?
+        assert bad is .Some(t) && t.contains("\"isError\":true") && t.contains("unknown mood words")
+        let missing = mcp_exchange(tctx(), r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"zzz","arguments":{}}}"#)?
+        assert missing is .Some(t) && (t.contains("isError") || t.contains("error"))
+        let ping = mcp_exchange(tctx(), r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#)?
+        assert ping is .Some(t) && t.contains("\"id\":6")
+        assert get_day("2026-03-10")?.entries.len() == 1
+    }
+}
+
+test "the HTTP routes answer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
+        init_store()?
+        let page = http.call(.Get, "/")
+        assert page.status == 200 && body_of(page).contains("Sync Ratio")
+        let health = http.call(.Get, "/healthz")
+        assert health.status == 200
+        let manual = http.call(.Get, "/utcp", "Host: sync-ratio.test:8448\r\nX-Forwarded-Proto: https")
+        assert manual.status == 200 && body_of(manual).contains("https://sync-ratio.test:8448/tools/add_entry")
+        let add = http.call(.Post, "/tools/add_entry", "", r#"{"text":"over http","moods":["happy"],"date":"1960-01-01"}"#)
+        assert add.status == 200 && body_of(add).contains("over http")
+        let day = http.call(.Post, "/tools/get_day", "", r#"{"date":"1960-01-01"}"#)
+        assert day.status == 200 && body_of(day).contains("\"family\":\"joyful\"")
+        let bad = http.call(.Post, "/tools/add_entry", "", r#"{"moods":["nope"]}"#)
+        assert bad.status == 400 && body_of(bad).contains("\"error\"")
+        let unknown = http.call(.Post, "/tools/nope", "", "{}")
+        assert unknown.status == 404
+        let wrong = http.call(.Get, "/tools/get_day")
+        assert wrong.status == 405
+        let mcp_get = http.call(.Get, "/mcp")
+        assert mcp_get.status == 405
+        let mcp_post = http.call(.Post, "/mcp", "", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        assert mcp_post.status == 200 && body_of(mcp_post).contains("add_entry")
+        let nothing = http.call(.Get, "/nothing")
+        assert nothing.status == 404
+    }
+}
+
+test "photos upload, serve back, and refuse bad names and bad files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
+        init_store()?
+        let up = http.call(.Post, "/photos", "", "GIF89a-not-really-but-starts-like-one")
+        assert up.status == 201
+        let got = std.json.decode<Uploaded>(body_of(up))?
+        assert got.name.ends_with(".gif") && is_photo_name(got.name)
+        assert got.url == "/photos/${got.name}"
+        let back = http.call(.Get, got.url)
+        assert back.status == 200 && back.content_type == "image/gif"
+        let used = http.call(.Post, "/tools/add_entry", "", "{\"text\":\"with photo\",\"moods\":[\"happy\"],\"photo\":\"${got.name}\"}")
+        assert used.status == 200 && body_of(used).contains("photo_url")
+        let empty = http.call(.Post, "/photos", "", "")
+        assert empty.status == 400
+        let text = http.call(.Post, "/photos", "", "just some text")
+        assert text.status == 415
+        let evil = http.call(.Get, "/photos/..%2F..%2Fetc%2Fpasswd")
+        assert evil.status == 404
+        let notname = http.call(.Get, "/photos/passwd")
+        assert notname.status == 404
+    }
+}
+
+test "images are recognized by their first bytes" {
+    assert sniff_image(b"\xff\xd8\xff\xe0abc") == "jpg"
+    assert sniff_image(b"\x89PNG\x0d\x0a\x1a\x0a....") == "png"
+    assert sniff_image(b"GIF89a....") == "gif"
+    assert sniff_image(b"RIFF\x00\x00\x00\x00WEBPVP8 ") == "webp"
+    assert sniff_image(b"MZ\x90\x00") == ""
+    assert sniff_image(b"") == ""
+}
+
+test "add_mood works through the shared registry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let ok = call_tool(tctx(), "add_mood", r#"{"word":"cozy","family":"calm"}"#)?
+        assert ok.contains("cozy")
+        let fam = call_tool(tctx(), "add_mood", r##"{"word":"curious","family":"wonder","color":"#00aa88"}"##)?
+        assert fam.contains("wonder")
+        assert status_of(try call_tool(tctx(), "add_mood", r#"{"word":"x","family":"nowhere"}"#)) == 400
+        assert status_of(try call_tool(tctx(), "add_mood", r#"{"word":"cozy","family":"sad"}"#)) == 409
+        assert status_of(try call_tool(tctx(), "add_mood", r#"{"family":"calm"}"#)) == 400
+    }
+}
+
+test "get_today, tz and export work through the registry and the routes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
+        init_store()?
+        let t = http.call(.Post, "/tools/get_today", "", r#"{"tz":"America/Denver"}"#)
+        assert t.status == 200 && body_of(t).contains("\"tz\":\"America/Denver\"") && body_of(t).contains("\"default_tz\":\"America/Phoenix\"")
+        let manual = http.call(.Get, "/utcp", "Host: sync-ratio.test")
+        assert body_of(manual).contains("\"timezone\":{\"default\":\"America/Phoenix\"") && body_of(manual).contains("export_journal")
+        let add = http.call(.Post, "/tools/add_entry", "", r#"{"text":"exported","moods":["happy"],"date":"1960-01-01","time":"22:00","source":"test-agent"}"#)
+        assert add.status == 200 && body_of(add).contains("\"tz\":\"America/Phoenix\"") && body_of(add).contains("\"source\":\"test-agent\"")
+        let badtz = http.call(.Post, "/tools/add_entry", "", r#"{"moods":["happy"],"tz":"Europe/Paris"}"#)
+        assert badtz.status == 400
+        let js = http.call(.Get, "/export.json")
+        assert js.status == 200 && body_of(js).contains("exported") && body_of(js).contains("test-agent")
+        let md = http.call(.Get, "/export.md?from=1960-01-01&to=1960-12-31")
+        assert md.status == 200 && body_of(md).contains("# Sync Ratio journal") && body_of(md).contains("exported")
+        let empty = http.call(.Get, "/export.md?from=2000-01-01")
+        assert empty.status == 200 && !body_of(empty).contains("exported")
+        let tool = http.call(.Post, "/tools/export_journal", "", r#"{"format":"markdown"}"#)
+        assert tool.status == 200 && body_of(tool).contains("\"markdown\"")
+    }
+}

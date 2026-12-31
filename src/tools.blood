@@ -1,0 +1,251 @@
+/// The one tool registry. `tool_defs` lists every tool once (name, description, JSON schema) and
+/// `call_tool` runs one by name. The UTCP manual, `POST /tools/<name>`, the MCP `tools/list` and
+/// the MCP `tools/call` all read these two, so a tool added here shows up on every surface.
+namespace sync_ratio
+
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    /// JSON Schema of the arguments, as JSON text.
+    pub schema: str
+}
+
+
+/// Every tool, in the order clients see them.
+pub fn tool_defs() -> Vec<ToolDef> {
+    [
+        ToolDef {
+            name: "add_entry",
+            description: "Add a journal entry. Give the text and one or more mood words (exact words from list_moods). Pass tz (an IANA zone such as America/New_York or America/Denver) for the zone you are in; without it the server default zone is used (see get_today). The entry is dated by the wall clock in that zone: omit date for today there, or pass date (YYYY-MM-DD) to backfill a past day, and time (HH:MM) to place it within the day. photo is the name of an uploaded photo (POST /photos). source names who is writing (your agent name). Returns the entry (with its local date, time, tz and UTC instant `at`), the resolved date and tz, and the day it belongs to with the main mood.",
+            schema: r##"{"type":"object","properties":{"text":{"type":"string","description":"What happened or how it felt. May be empty."},"moods":{"type":"array","items":{"type":"string"},"minItems":1,"description":"One or more exact mood words, such as happy or worried."},"date":{"type":"string","description":"Day of the entry, YYYY-MM-DD. Defaults to today in tz. Days after today in tz are refused."},"time":{"type":"string","description":"Wall-clock time in tz, HH:MM. Defaults to now for today, 12:00 for another day."},"photo":{"type":"string","description":"Name of a photo already uploaded to POST /photos."},"source":{"type":"string","description":"Who is writing, such as an agent name. Defaults to unknown."},"tz":{"type":"string","description":"IANA zone you are in, such as America/Chicago. Defaults to the server zone."}},"required":["moods"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "get_day",
+            description: "Get one day: every entry with its mood words, the day's main mood (and whether it was set by hand), and how many entries carry each mood family. The main mood is the family that appears in the most entries (a family counts once per entry); a tie goes to the family of the latest entry.",
+            schema: r##"{"type":"object","properties":{"date":{"type":"string","description":"A day as YYYY-MM-DD. Defaults to today in tz."},"tz":{"type":"string","description":"IANA zone that decides today. Defaults to the server zone."}},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "update_entry",
+            description: "Edit an entry's text, mood words, date, time, zone or photo. Only the fields you pass change. source records who made this edit. The previous version is kept as a revision, and the entry then shows as edited. Pass photo as an empty string to remove its photo.",
+            schema: r##"{"type":"object","properties":{"id":{"type":"integer","description":"Entry id."},"text":{"type":"string"},"moods":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Replaces the entry's mood words."},"date":{"type":"string","description":"Move the entry to another day, YYYY-MM-DD."},"time":{"type":"string","description":"HH:MM"},"photo":{"type":"string","description":"Name of an uploaded photo, or an empty string to remove it."},"source":{"type":"string","description":"Who is editing. Defaults to unknown."},"tz":{"type":"string","description":"Set the entry's zone (IANA name). The stored date and time stay as the wall clock in that zone."}},"required":["id"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "delete_entry",
+            description: "Move an entry to the trash. It can be restored with restore_entry for 30 days, then it is purged for good.",
+            schema: r##"{"type":"object","properties":{"id":{"type":"integer","description":"Entry id."}},"required":["id"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "restore_entry",
+            description: "Bring an entry back from the trash (within 30 days of deleting it).",
+            schema: r##"{"type":"object","properties":{"id":{"type":"integer","description":"Entry id."}},"required":["id"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "list_trash",
+            description: "List entries in the trash, newest deletion first. Entries older than 30 days in the trash are purged.",
+            schema: r##"{"type":"object","properties":{},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "set_day_mood",
+            description: "Set a day's main mood by hand to a mood family (such as calm or sad). The choice stays even when more entries are added to the day. Leave family out, or pass an empty string, to clear it and go back to the computed mood.",
+            schema: r##"{"type":"object","properties":{"date":{"type":"string","description":"A day as YYYY-MM-DD."},"family":{"type":"string","description":"A family name from list_moods. Empty or missing clears the override."}},"required":["date"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "missed_days",
+            description: "List days with no entry. Runs from the earliest entry (or from) up to yesterday (or to).",
+            schema: r##"{"type":"object","properties":{"from":{"type":"string","description":"First day to check, YYYY-MM-DD. Defaults to the day of the earliest entry."},"to":{"type":"string","description":"Last day to check, YYYY-MM-DD. Defaults to yesterday."}},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "list_moods",
+            description: "List the mood families (each with its square colour) and their mood words. To add words, prefer add_mood. (Passing family and word here still adds a word, for older callers.)",
+            schema: r##"{"type":"object","properties":{"family":{"type":"string","description":"Family to add the word to, or to create."},"word":{"type":"string","description":"A new mood word (letters, spaces, hyphens)."},"color":{"type":"string","description":"#rrggbb colour for a new family."}},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "search_entries",
+            description: "Search entries, newest first. All filters you give must match: text (case-insensitive substring), mood (one exact word), family, and a date range.",
+            schema: r##"{"type":"object","properties":{"query":{"type":"string","description":"Text to find in the entry text, ignoring case."},"mood":{"type":"string","description":"An exact mood word."},"family":{"type":"string","description":"A mood family name."},"from":{"type":"string","description":"First day, YYYY-MM-DD."},"to":{"type":"string","description":"Last day, YYYY-MM-DD."},"limit":{"type":"integer","description":"Most entries to return (default 50, at most 500)."}},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "get_range",
+            description: "Get the main mood of each day in a date range, with the family counts, as the year grid shows it. Only days with entries or a manual mood are listed. Each day has the square color and, when computed, the dominant word.",
+            schema: r##"{"type":"object","properties":{"from":{"type":"string","description":"First day, YYYY-MM-DD."},"to":{"type":"string","description":"Last day, YYYY-MM-DD."}},"required":["from","to"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "get_today",
+            description: "What day and time it is, in a zone: the local date, time, UTC offset and the UTC instant. Pass tz (IANA name) for the zone you are in; without it the server default zone is used and reported as default_tz. Use it to check which day an add_entry without a date would land on.",
+            schema: r##"{"type":"object","properties":{"tz":{"type":"string","description":"IANA zone, such as America/Chicago. Defaults to the server zone."}},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "export_journal",
+            description: "Export the whole journal as JSON or Markdown: every entry with its text, mood words, source, zone, UTC instant, photo path (a path, never the image bytes) and earlier revisions, plus the mood list. Entries in the trash are left out unless include_trashed is true. With format json the result is the export itself; with format markdown it is {format, filename, markdown}. The page offers the same files at /export.json and /export.md.",
+            schema: r##"{"type":"object","properties":{"format":{"type":"string","enum":["json","markdown"],"description":"json (default) or markdown."},"from":{"type":"string","description":"First day, YYYY-MM-DD. Defaults to the start."},"to":{"type":"string","description":"Last day, YYYY-MM-DD. Defaults to the end."},"include_trashed":{"type":"boolean","description":"Also include entries in the trash. Default false."}},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "add_mood",
+            description: "Add a mood word to a family so entries can use it. If the family already exists, just give family and word. To start a new family, also give color (#rrggbb), which is required only then. Adding a word already in that family changes nothing; a word that belongs to another family is refused (409); an unknown family without color is refused (400). Returns the full list of families and words.",
+            schema: r##"{"type":"object","properties":{"word":{"type":"string","description":"The new mood word (letters, spaces, hyphens)."},"family":{"type":"string","description":"An existing family name, or a new one to create."},"color":{"type":"string","description":"#rrggbb colour, required only when the family is new."}},"required":["word","family"],"additionalProperties":false}"##,
+        },
+    ]
+}
+
+@derive(std.Json)
+priv struct AddArgs {
+    text: str = ""
+    moods: Vec<str> = []
+    date: Option<str>
+    time: Option<str>
+    photo: Option<str>
+    source: Option<str>
+    tz: Option<str>
+}
+
+@derive(std.Json)
+priv struct UpdateArgs {
+    id: i64
+    text: Option<str>
+    moods: Option<Vec<str>>
+    date: Option<str>
+    time: Option<str>
+    photo: Option<str>
+    source: Option<str>
+    tz: Option<str>
+}
+
+@derive(std.Json, Copy)
+priv struct IdArgs { id: i64 }
+
+@derive(std.Json)
+priv struct DayArgs {
+    date: Option<str>
+    tz: Option<str>
+}
+
+@derive(std.Json)
+priv struct TodayArgs { tz: Option<str> }
+
+@derive(std.Json)
+priv struct ExportArgs {
+    format: Option<str>
+    from: Option<str>
+    to: Option<str>
+    include_trashed: Option<bool>
+}
+
+@derive(std.Json)
+priv struct SetMoodArgs {
+    date: str
+    family: Option<str>
+}
+
+@derive(std.Json)
+priv struct MissedArgs {
+    from: Option<str>
+    to: Option<str>
+}
+
+@derive(std.Json)
+priv struct MoodArgs {
+    family: Option<str>
+    word: Option<str>
+    color: Option<str>
+}
+
+@derive(std.Json)
+priv struct AddMoodArgs {
+    word: str
+    family: str
+    color: Option<str>
+}
+
+@derive(std.Json)
+priv struct SearchArgs {
+    query: Option<str>
+    mood: Option<str>
+    family: Option<str>
+    from: Option<str>
+    to: Option<str>
+    limit: Option<i64>
+}
+
+@derive(std.Json)
+priv struct RangeArgs {
+    from: str
+    to: str
+}
+
+priv fn parse_args<T: std.Json>(raw: str) -> T fails { ToolFail } {
+    let text = if raw.trim().is_empty() { "{}" } else { raw }
+    let parsed = try std.json.decode<T>(text)
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => fail ToolFail { status: 400, message: "the arguments are not valid for this tool: send a JSON object that matches its input schema" },
+    }
+}
+
+priv fn out<T: std.Json>(value: T) -> str { std.json.encode(value) }
+
+/// True when `name` is a registered tool.
+pub fn has_tool(name: str) -> bool {
+    for t in tool_defs() {
+        if t.name == name { return true }
+    }
+    false
+}
+
+/// Runs the tool `name` on the JSON object `args` and returns its result as JSON text. A tool the
+/// caller got wrong fails with a 4xx `ToolFail`; a database fault is a 500.
+pub fn call_tool(ctx: Ctx, name: str, args: str) -> str needs { sql.Db, std.sys.Fs } fails { ToolFail } {
+    try {
+        run_tool(ctx, name, args)?
+    } catch {
+        ToolFail { status, message } => fail ToolFail { status, message: message.clone() },
+        _ => fail ToolFail { status: 500, message: "the database failed to answer" },
+    }
+}
+
+priv fn run_tool(ctx: Ctx, name: str, args: str) -> str needs { sql.Db, std.sys.Fs } fails { ToolFail, sql.Error } {
+    if name == "add_entry" {
+        let a: AddArgs = parse_args(args)?
+        out(add_entry(ctx, a.text, a.moods, a.date, a.time, a.photo, a.source, a.tz)?)
+    } else if name == "get_day" {
+        let a: DayArgs = parse_args(args)?
+        let tz = clean_tz(ctx, a.tz)?
+        out(get_day(a.date ?? now_in(ctx, tz).date)?)
+    } else if name == "update_entry" {
+        let a: UpdateArgs = parse_args(args)?
+        out(update_entry(ctx, a.id, a.text, a.moods, a.date, a.time, a.photo, a.source, a.tz)?)
+    } else if name == "delete_entry" {
+        let a: IdArgs = parse_args(args)?
+        out(delete_entry(ctx, a.id)?)
+    } else if name == "restore_entry" {
+        let a: IdArgs = parse_args(args)?
+        out(restore_entry(ctx, a.id)?)
+    } else if name == "list_trash" {
+        out(list_trash(ctx)?)
+    } else if name == "set_day_mood" {
+        let a: SetMoodArgs = parse_args(args)?
+        out(set_day_mood(a.date, a.family)?)
+    } else if name == "missed_days" {
+        let a: MissedArgs = parse_args(args)?
+        out(missed_days(ctx, a.from, a.to)?)
+    } else if name == "list_moods" {
+        let a: MoodArgs = parse_args(args)?
+        out(list_moods(a.word, a.family, a.color)?)
+    } else if name == "add_mood" {
+        let a: AddMoodArgs = parse_args(args)?
+        out(add_mood(a.word, a.family, a.color)?)
+    } else if name == "get_today" {
+        let a: TodayArgs = parse_args(args)?
+        out(today_info(ctx, clean_tz(ctx, a.tz)?))
+    } else if name == "export_journal" {
+        let a: ExportArgs = parse_args(args)?
+        export_journal(ctx, a.format, a.from, a.to, a.include_trashed)?
+    } else if name == "search_entries" {
+        let a: SearchArgs = parse_args(args)?
+        out(search_entries(a.query, a.mood, a.family, a.from, a.to, a.limit)?)
+    } else if name == "get_range" {
+        let a: RangeArgs = parse_args(args)?
+        out(get_range(a.from, a.to)?)
+    } else {
+        fail ToolFail { status: 404, message: "no tool named '$name'" }
+    }
+}

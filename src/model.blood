@@ -1,0 +1,176 @@
+/// Shared types: tool failures, request context and the JSON shapes tools return.
+namespace sync_ratio
+
+/// A tool failed in a way the caller can see. `status` is an HTTP status (400 bad input,
+/// 404 not found, 409 conflict); the message is shown to the caller as is.
+pub struct ToolFail {
+    pub status: u16
+    pub message: str
+}
+
+priv fn bad(message: str) -> ToolFail { ToolFail { status: 400, message: message.clone() } }
+
+priv fn missing(message: str) -> ToolFail { ToolFail { status: 404, message: message.clone() } }
+
+/// What a tool call needs to know about the world, so the store itself never reads a clock.
+pub struct Ctx {
+    /// Folder that holds uploaded photos.
+    pub photo_dir: str
+    /// Today's local date, `YYYY-MM-DD`.
+    pub today: str
+    /// The local time, `HH:MM`.
+    pub hhmm: str
+    /// The server's default zone (IANA name); `today` and `hhmm` are the wall clock there.
+    pub zone: str
+    /// Now, in seconds since 1970 (UTC).
+    pub now_s: i64
+}
+
+/// Deleted entries stay in the trash this long before they are purged.
+pub const TRASH_DAYS: i64 = 30
+
+@derive(std.Json)
+pub struct MoodTag {
+    pub word: str
+    pub family: str
+}
+
+@derive(std.Json)
+pub struct Revision {
+    /// 1 is the first version of the entry.
+    pub rev: i64
+    pub date: str
+    pub time: str
+    pub text: str
+    pub moods: Vec<str>
+    pub photo: Option<str>
+    /// When this version was replaced by the next, seconds since 1970 (UTC).
+    pub replaced_at: i64
+    /// Who wrote this version: an agent name or "page".
+    pub source: str
+    /// Zone the writer was in, and the UTC instant of this version (seconds since 1970).
+    pub tz: str
+    pub at: i64
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub id: i64
+    pub date: str
+    pub time: str
+    pub text: str
+    pub moods: Vec<MoodTag>
+    /// Full path of the photo file, if any.
+    pub photo: Option<str>
+    /// Where the page serves the photo from, if any.
+    pub photo_url: Option<str>
+    pub edited: bool
+    /// The version now shown (1 until edited).
+    pub revision: i64
+    /// Earlier versions, oldest first. Empty until the entry is edited.
+    pub revisions: Vec<Revision>
+    /// Set when the entry is in the trash (seconds since 1970, UTC).
+    pub deleted_at: Option<i64>
+    /// Who last saved this version: an agent name, "page", or "unknown".
+    pub source: str
+    /// IANA zone the writer was in. `date` and `time` are the wall clock there.
+    pub tz: str
+    /// The same moment as a UTC instant, seconds since 1970.
+    pub at: i64
+    /// Offset from UTC in `tz` at that moment, like -07:00.
+    pub utc_offset: str
+}
+
+@derive(std.Json)
+pub struct MainMood {
+    pub family: str
+    /// Square colour: the family colour, shaded by the day's dominant word.
+    pub color: str
+    pub word: Option<str>
+    /// `computed` from the entries, or `override` set by `set_day_mood`.
+    pub source: str
+}
+
+@derive(std.Json)
+pub struct FamilyCount {
+    pub family: str
+    /// Entries of the day that carry at least one word of the family.
+    pub count: u64
+}
+
+@derive(std.Json)
+pub struct Day {
+    pub date: str
+    pub main_mood: Option<MainMood>
+    /// The family set by hand with `set_day_mood`, if any.
+    pub day_override: Option<str>
+    pub family_counts: Vec<FamilyCount>
+    pub entries: Vec<Entry>
+}
+
+@derive(std.Json)
+pub struct DayDot {
+    pub date: str
+    pub main_mood: Option<str>
+    pub color: Option<str>
+    pub word: Option<str>
+    pub overridden: bool
+    pub entries: u64
+    pub family_counts: Vec<FamilyCount>
+}
+
+@derive(std.Json)
+pub struct Range {
+    pub from: str
+    pub to: str
+    pub days: Vec<DayDot>
+}
+
+@derive(std.Json)
+pub struct FamilyInfo {
+    pub name: str
+    pub color: str
+    pub words: Vec<str>
+}
+
+@derive(std.Json)
+pub struct MoodList {
+    pub families: Vec<FamilyInfo>
+}
+
+
+@derive(std.Json, Copy)
+pub struct Trashed {
+    pub id: i64
+    pub deleted_at: i64
+    /// The entry is purged for good after this moment (seconds since 1970, UTC).
+    pub purge_after: i64
+}
+
+@derive(std.Json)
+pub struct Found {
+    pub count: u64
+    pub entries: Vec<Entry>
+}
+
+@derive(std.Json)
+pub struct Missed {
+    pub from: str
+    pub to: str
+    pub count: u64
+    pub missed: Vec<str>
+}
+
+@derive(std.Json)
+pub struct EntryResult {
+    pub entry: Entry
+    pub day: Day
+    /// The day the entry is on: its local date in `tz`.
+    pub date: str
+    /// The zone that applied (the one given, else the server default).
+    pub tz: str
+    /// The entry's UTC instant, seconds since 1970.
+    pub at: i64
+    /// True when the caller gave no date and the server filled it in.
+    pub date_defaulted: bool
+}

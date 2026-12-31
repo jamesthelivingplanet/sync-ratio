@@ -1,0 +1,144 @@
+/// Which day it is, and when. Every entry carries the IANA zone its writer was in; the day it
+/// belongs to is the wall-clock date in that zone, and a UTC instant is stored beside it. When a
+/// caller gives no zone the server uses its default (`SYNC_RATIO_DEFAULT_TZ`, default UTC).
+///
+/// Blood's std has no zone database, so the zones that matter here are built in, with the rules of
+/// the United States and Canada: daylight time starts on the second Sunday of March at 02:00 local
+/// standard time and ends on the first Sunday of November at 02:00 local daylight time. Those rules
+/// are right for 2007 onwards (Tijuana has followed them since 2010); earlier dates can be off by
+/// an hour. Zones outside the list below (Europe, Asia, Mexico City, ...) are refused with a 400.
+/// In the repeated hour when daylight time ends, an entry written as a bare wall-clock time is
+/// read as the first (daylight) one; a time that does not exist when the clocks jump forward is
+/// read with the standard offset.
+namespace sync_ratio
+
+pub const DEFAULT_ZONE: str = "UTC"
+
+/// A moment as seen on a wall clock in a zone.
+pub struct Local {
+    pub date: str
+    pub hhmm: str
+    /// Minutes east of UTC in force at that moment (-420 in Denver in summer).
+    pub offset_min: i64
+    pub dst: bool
+}
+
+/// What `get_today` returns.
+@derive(std.Json)
+pub struct TodayInfo {
+    pub date: str
+    pub time: str
+    pub tz: str
+    /// Offset from UTC as `+HH:MM` or `-HH:MM`.
+    pub utc_offset: str
+    pub dst: bool
+    /// The same moment as a UTC instant, seconds since 1970.
+    pub at: i64
+    /// The zone used when a caller names none.
+    pub default_tz: str
+}
+
+@derive(Copy)
+priv struct Rule {
+    std_min: i64
+    dst: bool
+}
+
+priv fn rule_of(name: str) -> Option<Rule> {
+    if name == "America/Tijuana" || name == "America/Los_Angeles" || name == "America/Vancouver" {
+        .Some(Rule { std_min: -480, dst: true })
+    } else if name == "America/Anchorage" {
+        .Some(Rule { std_min: -540, dst: true })
+    } else if name == "Pacific/Honolulu" {
+        .Some(Rule { std_min: -600, dst: false })
+    } else if name == "America/Denver" || name == "America/Edmonton" || name == "America/Boise" {
+        .Some(Rule { std_min: -420, dst: true })
+    } else if name == "America/Phoenix" {
+        .Some(Rule { std_min: -420, dst: false })
+    } else if name == "America/Chicago" || name == "America/Winnipeg" {
+        .Some(Rule { std_min: -360, dst: true })
+    } else if name == "America/New_York" || name == "America/Toronto" || name == "America/Detroit" {
+        .Some(Rule { std_min: -300, dst: true })
+    } else if name == "UTC" || name == "Etc/UTC" {
+        .Some(Rule { std_min: 0, dst: false })
+    } else {
+        .None
+    }
+}
+
+/// True when `name` is a zone this server knows.
+pub fn zone_known(name: str) -> bool { rule_of(name) is .Some(_) }
+
+/// The supported zone names, for error messages and the manual.
+pub fn zone_names() -> str {
+    "America/Phoenix, America/Denver, America/Boise, America/Edmonton, America/Chicago, America/Winnipeg, America/New_York, America/Toronto, America/Detroit, America/Los_Angeles, America/Vancouver, America/Tijuana, America/Anchorage, Pacific/Honolulu, UTC"
+}
+
+priv fn pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The first Sunday on or after day number `first` (days since 1970-01-01, a Thursday).
+priv fn sunday_on_or_after(first: i64) -> i64 {
+    let wd = (first + 4) % 7
+    first + (7 - wd) % 7
+}
+
+/// Local clock for the UTC moment `utc_s` (seconds since 1970) in `zone`. An unknown zone reads as UTC.
+pub fn local_at(zone: str, utc_s: i64) -> Local {
+    let rule = rule_of(zone) ?? Rule { std_min: 0, dst: false }
+    let offset = rule.std_min
+    if rule.dst {
+        let std_local = utc_s + rule.std_min * 60
+        let year = day_text(std_local / 86400)[0..4].clone()
+        let start_day = sunday_on_or_after(day_number("$year-03-01")) + 7
+        let end_day = sunday_on_or_after(day_number("$year-11-01"))
+        let start_utc = start_day * 86400 + 7200 - rule.std_min * 60
+        let end_utc = end_day * 86400 + 7200 - (rule.std_min + 60) * 60
+        if utc_s >= start_utc && utc_s < end_utc { offset = rule.std_min + 60 }
+    }
+    let local_s = utc_s + offset * 60
+    let secs = local_s % 86400
+    Local {
+        date: day_text(local_s / 86400),
+        hhmm: "${pad2(secs / 3600)}:${pad2((secs % 3600) / 60)}",
+        offset_min: offset,
+        dst: offset != rule.std_min,
+    }
+}
+
+/// The UTC instant (seconds since 1970) of the wall-clock `date` and `hhmm` in `zone`.
+pub fn instant_of(zone: str, date: str, hhmm: str) -> i64 {
+    let h = (hhmm.byte(0) - '0').to_i64() * 10 + (hhmm.byte(1) - '0').to_i64()
+    let m = (hhmm.byte(3) - '0').to_i64() * 10 + (hhmm.byte(4) - '0').to_i64()
+    let local_s = day_number(date) * 86400 + h * 3600 + m * 60
+    let rule = rule_of(zone) ?? Rule { std_min: 0, dst: false }
+    // Try daylight time first (the first of a repeated hour), keep it if it reads back the same.
+    if rule.dst {
+        let guess = local_s - (rule.std_min + 60) * 60
+        let back = local_at(zone, guess)
+        if back.dst && back.date == date && back.hhmm == hhmm { return guess }
+    }
+    local_s - rule.std_min * 60
+}
+
+/// `+HH:MM` or `-HH:MM` for an offset in minutes.
+pub fn offset_text(min: i64) -> str {
+    let sign = if min < 0 { "-" } else { "+" }
+    let a = if min < 0 { 0 - min } else { min }
+    "$sign${pad2(a / 60)}:${pad2(a % 60)}"
+}
+
+/// Now in `tz`, for `get_today`.
+pub fn today_info(ctx: Ctx, tz: str) -> TodayInfo {
+    let l = now_in(ctx, tz)
+    TodayInfo { date: l.date.clone(), time: l.hhmm.clone(), tz: tz.clone(), utc_offset: offset_text(l.offset_min), dst: l.dst, at: ctx.now_s, default_tz: ctx.zone.clone() }
+}
+
+/// The wall clock now in `zone`. For the server's own default zone this is the `today` and
+/// `hhmm` already in `ctx`, so one request never sees two different "todays".
+pub fn now_in(ctx: Ctx, zone: str) -> Local {
+    let l = local_at(zone, ctx.now_s)
+    if zone == ctx.zone {
+        return Local { date: ctx.today.clone(), hhmm: ctx.hhmm.clone(), offset_min: l.offset_min, dst: l.dst }
+    }
+    l
+}

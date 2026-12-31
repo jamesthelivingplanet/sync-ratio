@@ -1,0 +1,309 @@
+/// The HTTP surface: the page, `GET /utcp`, `POST /tools/<name>`, `POST /mcp`, and photos.
+namespace sync_ratio
+
+priv const ROUTE_PAGE: u32 = 1
+priv const ROUTE_UTCP: u32 = 2
+priv const ROUTE_TOOL: u32 = 3
+priv const ROUTE_MCP: u32 = 4
+priv const ROUTE_MCP_OTHER: u32 = 5
+priv const ROUTE_MCP_DELETE: u32 = 9
+priv const ROUTE_UPLOAD: u32 = 6
+priv const ROUTE_PHOTO: u32 = 7
+priv const ROUTE_HEALTH: u32 = 8
+priv const ROUTE_EXPORT_JSON: u32 = 10
+priv const ROUTE_EXPORT_MD: u32 = 11
+
+/// The largest photo accepted.
+pub const MAX_PHOTO_BYTES: u64 = 8 * 1024 * 1024
+
+pub const SERVER_NAME: str = "sync-ratio"
+pub const SERVER_VERSION: str = "0.1.0"
+pub const UTCP_VERSION: str = "1.0.0"
+
+// Time
+
+/// The date, time and Unix time for `ctx` in `zone` (an IANA name from `zone.blood`).
+pub fn make_ctx(photo_dir: str, zone: str) -> Ctx needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let secs = ts.ns / 1_000_000_000
+    let l = local_at(zone, secs)
+    Ctx {
+        photo_dir: photo_dir.clone(),
+        today: l.date.clone(),
+        hhmm: l.hhmm.clone(),
+        zone: if zone_known(zone) { zone.clone() } else { "UTC" },
+        now_s: secs,
+    }
+}
+
+// Responses
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv fn error_response(status: u16, message: str) -> http.Response {
+    json_response(status, "{\"error\":${std.json.encode(message)}}")
+}
+
+// The UTCP manual
+
+/// The UTCP manual for `base` (such as `https://host:8448`): one HTTP call template per tool, with
+/// the arguments under `body`, the same shape the other services' manuals use.
+pub fn utcp_manual(base: str, default_tz: str) -> str {
+    let root = if base.ends_with("/") { base[0..(base.len() - 1)].clone() } else { base.clone() }
+    let out: str = "{\"utcp_version\":${std.json.encode(UTCP_VERSION)},\"manual_version\":${std.json.encode(SERVER_VERSION)},\"timezone\":{\"default\":${std.json.encode(default_tz)},\"note\":\"Entries carry the IANA zone of their writer. Tools take an optional tz; without it this default applies. Supported zones are US and Canadian ones plus UTC; others are refused.\",\"supported\":${std.json.encode(zone_names())}},\"tools\":["
+    let first = true
+    for t in tool_defs() {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},")
+        out.push("\"inputs\":{\"type\":\"object\",\"description\":\"Tool arguments go under body; they are sent as the JSON request body.\",")
+        out.push("\"properties\":{\"body\":${t.schema}},\"additionalProperties\":false},")
+        out.push("\"tags\":[\"sync-ratio\",\"mood-journal\"],")
+        out.push("\"tool_call_template\":{\"call_template_type\":\"http\",\"http_method\":\"POST\",")
+        out.push("\"url\":${std.json.encode("$root/tools/${t.name}")},")
+        out.push("\"content_type\":\"application/json\",\"body_field\":\"body\",\"allowed_communication_protocols\":[\"http\"]}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// The address clients use: `public_base` when configured, else built from the request's Host and
+/// X-Forwarded-Proto headers (a reverse proxy normally forwards both).
+priv fn base_url(public_base: str, req: http.Request) -> str {
+    if !public_base.is_empty() { return public_base.clone() }
+    let host = req.header("Host") ?? "127.0.0.1"
+    let proto = req.header("X-Forwarded-Proto") ?? "http"
+    "$proto://$host"
+}
+
+// Tools over HTTP
+
+priv fn run_http_tool(ctx: Ctx, name: str, body: [u8]) -> http.Response needs { sql.Db, std.sys.Fs } {
+    if !has_tool(name) { return error_response(404, "no tool named '$name'") }
+    let args = try std.bytes.to_str(body)
+    let text = match args {
+        .Ok(t) => t,
+        .Err(_) => return error_response(400, "the request body is not UTF-8 text"),
+    }
+    try {
+        json_response(200, call_tool(ctx, name, text)?)
+    } catch {
+        ToolFail { status, message } => error_response(status, message),
+    }
+}
+
+// Export downloads
+
+priv fn export_checked(ctx: Ctx, from: Option<str>, to: Option<str>, trashed: bool) -> ExportDoc needs { sql.Db } fails { ToolFail } {
+    try {
+        build_export(ctx, from, to, trashed)?
+    } catch {
+        ToolFail { status, message } => fail ToolFail { status, message: message.clone() },
+        _ => fail ToolFail { status: 500, message: "the database failed to answer" },
+    }
+}
+
+/// `GET /export.json` and `GET /export.md`: the journal as a file. Optional query: `from`, `to`
+/// (YYYY-MM-DD) and `trashed=1` to include entries in the trash.
+priv fn export_download(ctx: Ctx, req: http.Request, markdown: bool) -> http.Response needs { sql.Db } {
+    let raw = try std.bytes.to_str(req.query())
+    let q: str = match raw {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+    let from = (try std.url.query_param(q, "from")).ok()
+    let to = (try std.url.query_param(q, "to")).ok()
+    let trashed = (std.url.query_param(q, "trashed") ?? "") == "1"
+    try {
+        let doc = export_checked(ctx, from, to, trashed)?
+        if markdown {
+            http.Response.text(200, export_markdown(doc))
+                .with_content_type("text/markdown; charset=utf-8")
+                .with_header("Content-Disposition", "attachment; filename=\"sync-ratio.md\"")
+        } else {
+            http.Response.text(200, std.json.encode(doc))
+                .with_content_type("application/json")
+                .with_header("Content-Disposition", "attachment; filename=\"sync-ratio.json\"")
+        }
+    } catch {
+        ToolFail { status, message } => error_response(status, message),
+    }
+}
+
+// MCP over HTTP (streamable, one JSON response per POST, no server-side session)
+
+@derive(std.Json)
+priv struct Probe { method: Option<str> }
+
+priv const INIT_FRAME: str = r##"{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"stateless-http","version":"0"}}}"##
+priv const INITIALIZED_FRAME: str = r##"{"jsonrpc":"2.0","method":"notifications/initialized"}"##
+
+priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for t in tool_defs() {
+        let schema = mcp.Schema.parse(t.schema)?
+        tools.push(mcp.Tool.new(t.name.clone(), t.description.clone(), move schema))
+    }
+    mcp.Catalog.new(tools: tools)?
+}
+
+/// Answers one MCP message. The server keeps no session: a request that is not `initialize` is
+/// preceded by a silent handshake so that any client can call `tools/list` or `tools/call`
+/// directly. Returns `None` for notifications (HTTP 202 with no body).
+priv fn mcp_exchange(ctx: Ctx, message: [u8]) -> Option<str> needs { sql.Db, std.sys.Fs } fails { mcp.Error } {
+    let session = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), SERVER_VERSION.clone()), build_catalog()?)?
+    let probe = try std.json.decode_bytes<Probe>(message)
+    let method: str = match probe {
+        .Ok(p) => p.method ?? "",
+        .Err(_) => "",
+    }
+    if method != "initialize" && method != "" && method != "notifications/initialized" && method != "ping" {
+        let _ = session.feed(INIT_FRAME)
+        let _ = session.take_outbound()
+        let _ = session.feed(INITIALIZED_FRAME)
+        let _ = session.take_outbound()
+    }
+    if session.feed(message) is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                let result = tool_result(ctx, call.name, call.arguments_raw)
+                let _ = session.reply_tool(call.id, move result)
+            },
+            _ => (),
+        }
+    }
+    let frames = session.take_outbound()
+    let reply: Option<str> = .None
+    for f in frames {
+        if reply.is_none() {
+            let text = try f.bytes.to_str()
+            match text {
+                .Ok(t) => reply = .Some(t),
+                .Err(_) => (),
+            }
+        }
+    }
+    reply
+}
+
+priv fn tool_result(ctx: Ctx, name: str, args: str) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } {
+    if !has_tool(name) { return mcp.Tool.Result.error("no tool named '$name'") }
+    try {
+        mcp.Tool.Result.text(call_tool(ctx, name, args)?)
+    } catch {
+        ToolFail { message, .. } => mcp.Tool.Result.error(message.clone()),
+    }
+}
+
+priv fn run_mcp(ctx: Ctx, body: [u8]) -> http.Response needs { sql.Db, std.sys.Fs } {
+    try {
+        match mcp_exchange(ctx, body)? {
+            .Some(text) => json_response(200, text),
+            .None => http.Response.empty(202),
+        }
+    } catch {
+        mcp.Error { message, .. } => error_response(500, "the MCP endpoint failed: ${message}"),
+    }
+}
+
+// Photos
+
+priv const PHOTO_HEX: str = "0123456789abcdef"
+
+/// `jpg`, `png`, `gif` or `webp` when the bytes start like that image, else an empty string.
+pub fn sniff_image(b: [u8]) -> str {
+    if b.len() >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff { return "jpg" }
+    if b.len() >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' && b[4] == 0x0d && b[5] == 0x0a && b[6] == 0x1a && b[7] == 0x0a { return "png" }
+    if b.len() >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' && (b[4] == '7' || b[4] == '9') && b[5] == 'a' { return "gif" }
+    if b.len() >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' { return "webp" }
+    ""
+}
+
+priv fn content_type_of(name: str) -> str {
+    if name.ends_with(".jpg") { "image/jpeg" } else if name.ends_with(".png") { "image/png" } else if name.ends_with(".gif") { "image/gif" } else { "image/webp" }
+}
+
+@derive(std.Json)
+priv struct Uploaded {
+    name: str
+    url: str
+    path: str
+}
+
+priv fn save_photo(photo_dir: str, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    if body.is_empty() { return error_response(400, "send the image as the request body") }
+    if body.len() > MAX_PHOTO_BYTES { return error_response(413, "photos can be at most 8 MiB") }
+    let ext = sniff_image(body)
+    if ext.is_empty() { return error_response(415, "only JPEG, PNG, GIF and WebP images are accepted") }
+    let rnd = try std.sys.Random.bytes(16)
+    let bytes = match rnd {
+        .Ok(v) => v,
+        .Err(_) => return error_response(500, "no randomness for a file name"),
+    }
+    let name: str = ""
+    for b in bytes {
+        let v = b.to_u64()
+        name.push(PHOTO_HEX[(v / 16)..(v / 16 + 1)])
+        name.push(PHOTO_HEX[(v % 16)..(v % 16 + 1)])
+    }
+    name.push(".")
+    name.push(ext)
+    let path = std.path.join(photo_dir, name)
+    try {
+        std.sys.Fs.make_dir_all(photo_dir)?
+        std.sys.Fs.write(path, body.to_vec())?
+        json_response(201, std.json.encode(Uploaded { name: name.clone(), url: "/photos/$name", path }))
+    } catch {
+        std.sys.IoError { .. } => error_response(500, "could not save the photo"),
+    }
+}
+
+priv fn send_photo(photo_dir: str, name: str) -> http.Response needs { std.sys.Fs } {
+    if !is_photo_name(name) { return error_response(404, "no such photo") }
+    let path = std.path.join(photo_dir, name)
+    let read = try std.sys.Fs.read(path)
+    match read {
+        .Ok(bytes) => http.Response.bytes(200, move bytes)
+            .with_content_type(content_type_of(name))
+            .with_header("Cache-Control", "private, max-age=86400")
+            .with_header("X-Content-Type-Options", "nosniff"),
+        .Err(_) => error_response(404, "no such photo"),
+    }
+}
+
+// The app
+
+pub layer App.SyncRatio(photo_dir: str, public_base: str, default_tz: str): http.App needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_PAGE)?
+        b.add(.Get, "/utcp", ROUTE_UTCP)?
+        b.add(.Post, "/tools/{name}", ROUTE_TOOL)?
+        b.add(.Post, "/mcp", ROUTE_MCP)?
+        b.add(.Get, "/mcp", ROUTE_MCP_OTHER)?
+        b.add(.Delete, "/mcp", ROUTE_MCP_DELETE)?
+        b.add(.Post, "/photos", ROUTE_UPLOAD)?
+        b.add(.Get, "/photos/{name}", ROUTE_PHOTO)?
+        b.add(.Get, "/healthz", ROUTE_HEALTH)?
+        b.add(.Get, "/export.json", ROUTE_EXPORT_JSON)?
+        b.add(.Get, "/export.md", ROUTE_EXPORT_MD)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            ROUTE_PAGE => http.Response.text(200, PAGE_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+            ROUTE_UTCP => json_response(200, utcp_manual(base_url(public_base, req), default_tz)),
+            ROUTE_TOOL => run_http_tool(make_ctx(photo_dir, default_tz), req.param(0) ?? "", req.body_bytes()),
+            ROUTE_MCP => run_mcp(make_ctx(photo_dir, default_tz), req.body_bytes()),
+            ROUTE_MCP_OTHER | ROUTE_MCP_DELETE => error_response(405, "this MCP endpoint answers POST only").with_header("Allow", "POST"),
+            ROUTE_UPLOAD => save_photo(photo_dir, req.body_bytes()),
+            ROUTE_PHOTO => send_photo(photo_dir, req.param(0) ?? ""),
+            ROUTE_HEALTH => http.Response.text(200, "ok"),
+            ROUTE_EXPORT_JSON => export_download(make_ctx(photo_dir, default_tz), req, false),
+            ROUTE_EXPORT_MD => export_download(make_ctx(photo_dir, default_tz), req, true),
+            _ => error_response(404, "not found"),
+        }
+    }
+}
