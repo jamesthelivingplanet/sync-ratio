@@ -118,7 +118,7 @@ test "the page links tokens then theme, allows only self-hosted resources, and m
         let r = http.call(.Get, "/")
         assert r.status == 200
         let csp = r.header("content-security-policy") ?? ""
-        assert csp.contains("default-src 'none'") && csp.contains("font-src 'self'") && csp.contains("style-src 'self' 'unsafe-inline'") && csp.contains("img-src 'self' data:")
+        assert csp.contains("default-src 'none'") && csp.contains("font-src 'self'") && csp.contains("style-src 'self' 'unsafe-inline'") && csp.contains("img-src 'self' data:") && csp.contains("manifest-src 'self'")
         assert !csp.contains("http://") && !csp.contains("https://") && !csp.contains("*")
         let h = asset_text(r)
         let tokens_at = h.find("href=\"assets/tokens.css\"")?
@@ -128,6 +128,9 @@ test "the page links tokens then theme, allows only self-hosted resources, and m
         assert theme_at < dd_at && h.contains("<script src=\"assets/dropdown.js\" defer></script>")
         assert csp.contains("script-src 'self' 'unsafe-inline'")
         assert h.contains("href=\"assets/favicon.svg\"")
+        assert h.contains("<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"assets/icon-32.png\">")
+        assert h.contains("<link rel=\"apple-touch-icon\" href=\"assets/apple-touch-icon.png\">")
+        assert h.contains("<link rel=\"manifest\" href=\"assets/manifest.webmanifest\">")
         assert !h.contains("http://") && !h.contains("https://") && !h.contains("//fonts.") && !h.contains("@import") && !h.contains("url(")
         assert !h.contains("prefers-color-scheme") && !h.contains("theme-color") && !h.contains("light dark")
     }
@@ -167,5 +170,60 @@ test "dropdown.css and dropdown.js are served with the right types, and dropdown
         assert !js.contains("http://") && !js.contains("https://") && !js.contains("eval(")
         assert serve_css("assets", "nope.js").status == 404
         assert serve_css("assets", "../dropdown.js").status == 404
+    }
+}
+
+test "the shipped icons and manifest are served with the right types, and unsafe or unknown names are 404" {
+    provide { std.sys.Host } {
+        for name in ["icon-32.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "icon-maskable-192.png", "icon-maskable-512.png"] {
+            let r = serve_asset("assets", name)
+            assert r.status == 200 && r.content_type == "image/png"
+            assert r.body.len() > 500
+            assert r.header("x-content-type-options") == .Some("nosniff")
+            assert (r.header("cache-control") ?? "").contains("max-age")
+        }
+        let ico = serve_asset("assets", "favicon.ico")
+        assert ico.status == 200 && ico.content_type == "image/x-icon" && ico.body.len() > 500
+        let svg = serve_asset("assets", "favicon.svg")
+        assert svg.status == 200 && svg.content_type == "image/svg+xml"
+        let m = serve_asset("assets", "manifest.webmanifest")
+        assert m.status == 200 && m.content_type == "application/manifest+json"
+        let text = asset_text(m)
+        assert text.contains("\"name\": \"Sync Ratio\"") && text.contains("\"short_name\": \"Sync Ratio\"") && text.contains("\"start_url\": \"/\"") && text.contains("\"display\": \"standalone\"")
+        assert text.contains("#0d0a12") && text.contains("icon-512.png") && text.contains("favicon.svg") && text.contains("\"purpose\": \"maskable\"")
+        assert serve_image("assets", "nope.png").status == 404
+        assert serve_image("assets", "../icon.png").status == 404
+        assert serve_image("assets", ".hidden.png").status == 404
+        assert serve_image("assets", "tokens.css").status == 404
+        assert serve_image("assets", "icon.gif").status == 404
+        assert serve_manifest("assets", "nope.webmanifest").status == 404
+        assert serve_manifest("assets", "favicon.svg").status == 404
+        assert serve_manifest("assets", "../manifest.webmanifest").status == 404
+        assert serve_asset("assets", "dropdown.js").content_type == "text/javascript; charset=utf-8"
+        assert serve_asset("assets", "theme.css").content_type == "text/css; charset=utf-8"
+        assert serve_asset("assets", "icon.gif").status == 404
+    }
+}
+
+test "GET /favicon.ico and the icon routes answer, and are 404 when the files are missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, sql.sqlite.Memory, App.SyncRatio("/photos", "", "America/Phoenix") } {
+        init_store()?
+        assert http.call(.Get, "/favicon.ico").status == 404
+        assert http.call(.Get, "/assets/icon-192.png").status == 404
+        let dir = assets_dir()
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(std.path.join(dir, "favicon.ico"), std.bytes.of_str("icofake"))?
+        std.sys.Fs.write(std.path.join(dir, "icon-192.png"), std.bytes.of_str("pngfake"))?
+        std.sys.Fs.write(std.path.join(dir, "manifest.webmanifest"), std.bytes.of_str("{}"))?
+        let f = http.call(.Get, "/favicon.ico")
+        assert f.status == 200 && f.content_type == "image/x-icon" && asset_text(f) == "icofake"
+        let a = http.call(.Get, "/assets/favicon.ico")
+        assert a.status == 200 && a.content_type == "image/x-icon"
+        let p = http.call(.Get, "/assets/icon-192.png")
+        assert p.status == 200 && p.content_type == "image/png" && asset_text(p) == "pngfake"
+        let m = http.call(.Get, "/assets/manifest.webmanifest")
+        assert m.status == 200 && m.content_type == "application/manifest+json"
+        assert http.call(.Get, "/assets/icon-512.png").status == 404
+        assert http.call(.Get, "/favicon.png").status == 404
     }
 }

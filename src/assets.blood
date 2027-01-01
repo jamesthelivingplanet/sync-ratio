@@ -1,6 +1,6 @@
 namespace sync_ratio
 
-// The design-system files the page links to: `/assets/tokens.css`, `/assets/theme.css`, `/assets/dropdown.css`, `/assets/dropdown.js`, `/assets/favicon.svg` and `/assets/fonts/<name>.woff2`.
+// The design-system files the page links to: `/assets/tokens.css`, `/assets/theme.css`, `/assets/dropdown.css`, `/assets/dropdown.js`, `/assets/favicon.svg`, the app icons and manifest (`/assets/icon-*.png`, `apple-touch-icon.png`, `favicon.ico`, `manifest.webmanifest`) and `/assets/fonts/<name>.woff2`.
 // They are plain files in an assets directory (see `assets_dir`), read on each request, so a restyle needs no rebuild.
 
 /// Where the asset files live: `$SYNC_RATIO_ASSETS`; else `assets/` beside the executable when it holds `tokens.css`; else `~/.repositories/sync-ratio/assets`.
@@ -58,4 +58,25 @@ pub fn serve_css(dir: str, name: str) -> http.Response needs { std.sys.Fs } {
 pub fn serve_font(dir: str, name: str) -> http.Response needs { std.sys.Fs } {
     if !safe_name(name) || !name.ends_with(".woff2") { return not_found() }
     file_response(std.path.join(std.path.join(dir, "fonts"), name), "font/woff2", "public, max-age=31536000, immutable")
+}
+
+/// `GET /assets/<name>.png|.ico`: the app icons (the SVG one goes through `serve_css`). Cached for a day.
+pub fn serve_image(dir: str, name: str) -> http.Response needs { std.sys.Fs } {
+    if !safe_name(name) { return not_found() }
+    let kind = if name.ends_with(".png") { "image/png" } else if name.ends_with(".ico") { "image/x-icon" } else { "" }
+    if kind.is_empty() { return not_found() }
+    file_response(std.path.join(dir, name), kind, "public, max-age=86400")
+}
+
+/// `GET /assets/manifest.webmanifest`: the web app manifest (name, start URL and the icons). Short cache.
+pub fn serve_manifest(dir: str, name: str) -> http.Response needs { std.sys.Fs } {
+    if !safe_name(name) || !name.ends_with(".webmanifest") { return not_found() }
+    file_response(std.path.join(dir, name), "application/manifest+json", "public, max-age=3600")
+}
+
+/// `GET /assets/<name>`: picks the server by extension (.png and .ico are images, .webmanifest the manifest; the rest goes to `serve_css`, which handles .css, .svg and .js and 404s anything else).
+pub fn serve_asset(dir: str, name: str) -> http.Response needs { std.sys.Fs } {
+    if name.ends_with(".png") || name.ends_with(".ico") { return serve_image(dir, name) }
+    if name.ends_with(".webmanifest") { return serve_manifest(dir, name) }
+    serve_css(dir, name)
 }
