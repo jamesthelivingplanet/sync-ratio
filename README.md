@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/favicon.svg" width="120" alt="Sync Ratio logo"></p>
+
 # Sync Ratio
 
 **A mood journal with a year grid, an HTTP page, and tools for your agents. Written in Blood.**
