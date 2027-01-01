@@ -12,6 +12,8 @@ pub const PAGE_HTML: str = r###"
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
 <link rel="stylesheet" href="assets/tokens.css">
 <link rel="stylesheet" href="assets/theme.css">
+<link rel="stylesheet" href="assets/dropdown.css">
+<script src="assets/dropdown.js" defer></script>
 <style>
 :root{--s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--s7:48px;--s8:64px;--t-fast:120ms;--t-mid:180ms}
 *{box-sizing:border-box}

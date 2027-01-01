@@ -1,0 +1,20 @@
+/* Shared dropdown component (see DESIGN.md). Role variables only: no hex colours, no font names. */
+.dd{position:relative;display:block;flex:1 1 auto;min-width:0}
+.dd.dd-auto{display:inline-block;flex:none}
+.dd-native{display:none!important}
+.dd-trigger{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;min-height:44px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius-s);background:var(--panel);color:var(--ink);font:inherit;text-align:left;cursor:pointer;outline:none;transition:border-color 120ms}
+.dd-trigger:hover{border-color:var(--dim)}
+.dd-trigger:focus-visible,.dd-trigger[aria-expanded=true]{border-color:var(--focus)}
+.dd-trigger:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.dd-trigger:disabled{opacity:.5;cursor:default}
+.dd-trigger:disabled:hover{border-color:var(--line)}
+.dd-text{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dd-chev{flex:none;width:7px;height:7px;margin:-3px 2px 0 0;border-right:2px solid var(--dim);border-bottom:2px solid var(--dim);transform:rotate(45deg);transition:transform 120ms}
+.dd-trigger[aria-expanded=true] .dd-chev{transform:rotate(-135deg);margin-top:3px}
+.dd-list{position:fixed;z-index:3000;margin:0;padding:4px;overflow-y:auto;overscroll-behavior:contain;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius-s);box-shadow:0 12px 32px color-mix(in srgb,var(--void) 80%,transparent);color:var(--ink);font:inherit;list-style:none}
+.dd-opt{position:relative;display:flex;white-space:nowrap;align-items:center;min-height:44px;padding:8px 36px 8px 16px;border-radius:calc(var(--radius-s) - 2px);color:var(--ink);cursor:pointer;user-select:none;-webkit-user-select:none}
+.dd-opt.dd-hi{background:var(--line)}
+.dd-opt[aria-selected=true]::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:2px;background:var(--focus)}
+.dd-opt[aria-selected=true]::after{content:"";position:absolute;right:14px;top:50%;width:5px;height:10px;margin-top:-7px;border-right:2px solid var(--ink);border-bottom:2px solid var(--ink);transform:rotate(45deg)}
+.dd-opt[aria-disabled=true]{color:var(--dim);cursor:default}
+@media (prefers-reduced-motion:reduce){.dd-trigger,.dd-chev{transition:none}}

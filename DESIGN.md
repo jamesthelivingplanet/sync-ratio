@@ -79,6 +79,7 @@ Each app lists its own accent colours in its repo's own DESIGN.md, not here. Kee
 - **Tiles and cards:** --panel, 10px radius, 1px --line, 16px padding. Hover raises the border to --dim.
 - **Tables:** no zebra stripes. Rows divided by 1px --line, header in --dim 13px.
 - **Status bars:** thin 6px bars with rounded ends, segment colours from the app accent set.
+- **Dropdowns:** use the shared dropdown component (dropdown.css + dropdown.js), never a native select. Trigger 44px, --panel, 1px --line, 8px radius, --ink text; open list 44px rows, hover/keyboard highlight --line, selected row has a left bar and a check, disabled rows --dim.
 - **Links:** --ink with a 1px --seal underline. Hover makes the text --seal.
 - **Empty states:** one line of --dim text and one secondary button. No illustrations.
 
@@ -99,6 +100,7 @@ Each app lists its own accent colours in its repo's own DESIGN.md, not here. Kee
 ```css
 :root {
   color-scheme: dark;
+  accent-color: var(--focus);
 
   /* Palette: named colours. Components never use these directly. */
   --abyss: #0d0a12;
@@ -162,6 +164,7 @@ Sync Ratio is one Blood binary; its single page is `assets/index.html`, compiled
 |---|---|
 | `assets/tokens.css` | The shared tokens, byte for byte (a test checks it). |
 | `assets/theme.css` | Sync Ratio's own variables and the `@font-face` rules. The only other place with hex colours and font names. |
+| `assets/dropdown.css`, `assets/dropdown.js` | The shared dropdown component (identical in every app). It replaces every native select; the original select stays in the page, hidden, and gets the same change events. `dropdown.js` is the one script loaded from `/assets` (CSP `script-src 'self' 'unsafe-inline'`). |
 | `assets/fonts/` | `playfair-display-900.woff2`, `inter-400.woff2`, `inter-600.woff2` and their OFL licence texts. |
 | `assets/favicon.svg` | The mark as a standalone icon (it has to hold its own colours, so it is the one SVG with hex values). |
 | `assets/index.html` | The page: component CSS (role variables only), markup, the header mark, the script. |

@@ -18,8 +18,8 @@ priv const ROUTE_FONT: u32 = 13
 /// The largest photo accepted.
 pub const MAX_PHOTO_BYTES: u64 = 8 * 1024 * 1024
 
-/// The Content-Security-Policy of the page: own styles, scripts, fonts and images, nothing from outside.
-pub const PAGE_CSP: str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+/// The Content-Security-Policy of the page: own styles, scripts (the page's inline script and the shared dropdown.js), fonts and images, nothing from outside.
+pub const PAGE_CSP: str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 pub const SERVER_NAME: str = "sync-ratio"
 pub const SERVER_VERSION: str = "0.1.0"

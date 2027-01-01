@@ -1,6 +1,6 @@
 namespace sync_ratio
 
-// The design-system files the page links to: `/assets/tokens.css`, `/assets/theme.css`, `/assets/favicon.svg` and `/assets/fonts/<name>.woff2`.
+// The design-system files the page links to: `/assets/tokens.css`, `/assets/theme.css`, `/assets/dropdown.css`, `/assets/dropdown.js`, `/assets/favicon.svg` and `/assets/fonts/<name>.woff2`.
 // They are plain files in an assets directory (see `assets_dir`), read on each request, so a restyle needs no rebuild.
 
 /// Where the asset files live: `$SYNC_RATIO_ASSETS`; else `assets/` beside the executable when it holds `tokens.css`; else `~/.repositories/sync-ratio/assets`.
@@ -44,12 +44,13 @@ priv fn file_response(path: str, content_type: str, cache: str) -> http.Response
         .with_header("X-Content-Type-Options", "nosniff")
 }
 
-/// `GET /assets/<name>.css` and `GET /assets/<name>.svg`: the stylesheets and the favicon. Short cache, so a restyle shows up soon.
+/// `GET /assets/<name>.css`, `.svg` and `.js`: the stylesheets, the favicon and the shared dropdown script. Short cache, so a restyle shows up soon.
 pub fn serve_css(dir: str, name: str) -> http.Response needs { std.sys.Fs } {
     if !safe_name(name) { return not_found() }
     let path = std.path.join(dir, name)
     if name.ends_with(".css") { return file_response(path, "text/css; charset=utf-8", "public, max-age=3600") }
     if name.ends_with(".svg") { return file_response(path, "image/svg+xml", "public, max-age=3600") }
+    if name.ends_with(".js") { return file_response(path, "text/javascript; charset=utf-8", "public, max-age=3600") }
     not_found()
 }
 

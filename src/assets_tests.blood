@@ -1,7 +1,7 @@
 namespace sync_ratio
 
 // tokens.css exactly as the design system gives it (two lines, one trailing newline).
-priv const TOKENS_EXPECTED: str = ":root{color-scheme:dark;--abyss:#0d0a12;--dusk:#18131f;--violet-line:#342a47;--bone:#f2eff6;--lilac-grey:#9a8fb0;--seal-red:#e01b24;--coral:#ff5c5c;--moss:#3a9a5a;--signal-blue:#2f7fd1;--hazard-yellow:#ffd23f;--hazard-orange:#ff8a1f;--acid-green:#9be22d;--void:var(--abyss);--panel:var(--dusk);--line:var(--violet-line);--ink:var(--bone);--dim:var(--lilac-grey);--seal:var(--seal-red);--error:var(--coral);--ok:var(--moss);--info:var(--signal-blue);--warn:var(--hazard-yellow);--signal:var(--hazard-orange);--focus:var(--acid-green);--radius-s:8px;--radius-m:10px;--radius-l:14px;--font-title:\"Playfair Display\",Georgia,serif;--font-body:Inter,system-ui,sans-serif}\n:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n"
+priv const TOKENS_EXPECTED: str = ":root{color-scheme:dark;accent-color:var(--focus);--abyss:#0d0a12;--dusk:#18131f;--violet-line:#342a47;--bone:#f2eff6;--lilac-grey:#9a8fb0;--seal-red:#e01b24;--coral:#ff5c5c;--moss:#3a9a5a;--signal-blue:#2f7fd1;--hazard-yellow:#ffd23f;--hazard-orange:#ff8a1f;--acid-green:#9be22d;--void:var(--abyss);--panel:var(--dusk);--line:var(--violet-line);--ink:var(--bone);--dim:var(--lilac-grey);--seal:var(--seal-red);--error:var(--coral);--ok:var(--moss);--info:var(--signal-blue);--warn:var(--hazard-yellow);--signal:var(--hazard-orange);--focus:var(--acid-green);--radius-s:8px;--radius-m:10px;--radius-l:14px;--font-title:\"Playfair Display\",Georgia,serif;--font-body:Inter,system-ui,sans-serif}\n:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n"
 
 priv fn asset_text(r: http.Response) -> str {
     match r.body {
@@ -124,6 +124,9 @@ test "the page links tokens then theme, allows only self-hosted resources, and m
         let tokens_at = h.find("href=\"assets/tokens.css\"")?
         let theme_at = h.find("href=\"assets/theme.css\"")?
         assert tokens_at < theme_at
+        let dd_at = h.find("href=\"assets/dropdown.css\"")?
+        assert theme_at < dd_at && h.contains("<script src=\"assets/dropdown.js\" defer></script>")
+        assert csp.contains("script-src 'self' 'unsafe-inline'")
         assert h.contains("href=\"assets/favicon.svg\"")
         assert !h.contains("http://") && !h.contains("https://") && !h.contains("//fonts.") && !h.contains("@import") && !h.contains("url(")
         assert !h.contains("prefers-color-scheme") && !h.contains("theme-color") && !h.contains("light dark")
@@ -144,4 +147,25 @@ test "the header mark is on the page: a seal ring, twelve ticks, two orbs and a 
     assert PAGE_HTML.split("M").len() > 12
     assert PAGE_HTML.contains("<span class=\"wm\">Sync Ratio</span>")
     assert PAGE_HTML.contains("<h1 class=\"mark\">")
+}
+
+test "dropdown.css and dropdown.js are served with the right types, and dropdown.css has no hex colours or font names" {
+    provide { std.sys.Host } {
+        let c = serve_css("assets", "dropdown.css")
+        assert c.status == 200 && c.content_type == "text/css; charset=utf-8"
+        let css = asset_text(c)
+        assert css.contains(".dd-trigger") && css.contains(".dd-list") && css.contains("var(--line)") && css.contains("var(--panel)")
+        assert !has_hex_colour(css)
+        for font in ["Playfair", "Inter", "Georgia", "Times", "Segoe", "Roboto", "system-ui", "sans-serif", "ui-serif", "monospace"] {
+            assert !css.contains(font)
+        }
+        let j = serve_css("assets", "dropdown.js")
+        assert j.status == 200 && j.content_type == "text/javascript; charset=utf-8"
+        assert j.header("x-content-type-options") == .Some("nosniff")
+        let js = asset_text(j)
+        assert js.contains("window.dropdown") && js.contains("aria-haspopup") && js.contains("listbox")
+        assert !js.contains("http://") && !js.contains("https://") && !js.contains("eval(")
+        assert serve_css("assets", "nope.js").status == 404
+        assert serve_css("assets", "../dropdown.js").status == 404
+    }
 }
